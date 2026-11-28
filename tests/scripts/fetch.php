@@ -1,0 +1,112 @@
+<?php
+/**
+ * Тесты fetch: тестируемый файл scripts/fetch.php — вызов скрипта как его зовёт агент.
+ * Fixture — локальный HTTP-сервер (tests/fixtures/router.php) и фейковый chrome в PATH.
+ * Проверяются код выхода, JSON-контракт stdout, перебор способов, отсутствие секрета в выводе.
+ * Запуск: php tests/scripts/fetch.php (или через tests/run.php). Код выхода 0/1.
+ */
+declare(strict_types=1);
+
+require_once __DIR__ . '/../lib.php';
+
+$root = dirname(__DIR__, 2);
+$script = $root . '/scripts/fetch.php';
+$tmp = sys_get_temp_dir() . '/wrf_test_fetch_' . getmypid();
+mkdir($tmp);
+$path0 = (string)getenv('PATH');
+$server = null;
+
+/** @return array{rc:int,stdout:string,stderr:string,report:array} */
+$run = function (array $args, array $env = []) use ($script, $tmp, $path0): array {
+    $r = runPhp($script, $args, $env + isolatedEnv($tmp) + ['PATH' => $path0]);
+    $d = json_decode($r['stdout'], true);
+    return $r + ['report' => is_array($d) ? $d : []];
+};
+$keys = static fn (array $report): string => implode(',', array_keys($report));
+$notes = static fn (array $report): string => implode(';', array_map(static fn ($a) => $a['method'] . '=' . $a['note'], $report['attempts'] ?? []));
+$CONTRACT = 'url,ok,method,status,bytes,out,final_url,proxy_available,config,hint,attempts,error';
+
+try {
+    check(lintOk($script), 'php -l scripts/fetch.php');
+    $server = startFixtureServer();
+    $base = $server['url'];
+
+    // ---- Неверный ввод: код 1, в stdout JSON-контракт, usage в stderr
+    $r = $run([]);
+    check($r['rc'] === 1, 'usage: без URL — код 1');
+    check(($r['report']['ok'] ?? true) === false && ($r['report']['url'] ?? null) === null && str_contains((string)($r['report']['error'] ?? ''), 'usage'), 'usage: JSON с ok=false и error=usage');
+    check($keys($r['report']) === $CONTRACT, 'usage: ключи JSON-контракта');
+    check(str_contains($r['stderr'], 'usage:'), 'usage: текст в stderr');
+    $r = $run([$base . '/ok', '--timeout', '0']);
+    check($r['rc'] === 1 && str_contains((string)($r['report']['error'] ?? ''), '--timeout'), 'timeout 0 — код 1, error');
+    $r = $run([$base . '/ok', '--timeout', 'abc']);
+    check($r['rc'] === 1 && str_contains((string)($r['report']['error'] ?? ''), '--timeout'), 'timeout abc — код 1, error');
+    $r = $run([$base . '/ok', '--timeout']);
+    check($r['rc'] === 1 && str_contains((string)($r['report']['error'] ?? ''), '--timeout'), 'timeout без значения — код 1, error');
+
+    // ---- Открытая страница: direct, тело в файл
+    $out = $tmp . '/article.html';
+    $r = $run([$base . '/ok', '--out', $out, '--no-wayback', '--no-chrome']);
+    check($r['rc'] === 0 && ($r['report']['ok'] ?? false) === true, 'ok: код 0, ok=true');
+    check($keys($r['report']) === $CONTRACT, 'ok: ключи JSON-контракта');
+    check(($r['report']['method'] ?? '') === 'direct' && ($r['report']['status'] ?? 0) === 200 && ($r['report']['bytes'] ?? 0) > 100, 'ok: method=direct, status=200, bytes');
+    check(($r['report']['out'] ?? '') === $out && str_contains((string)file_get_contents($out), 'Текст статьи'), 'ok: тело в файле --out');
+    check(($r['report']['final_url'] ?? '') === $base . '/ok' && ($r['report']['proxy_available'] ?? true) === false && ($r['report']['hint'] ?? null) === null && ($r['report']['error'] ?? null) === null, 'ok: final_url, proxy_available=false, hint=null, error=null');
+    check(count($r['report']['attempts'] ?? []) === 1 && $notes($r['report']) === 'direct=', 'ok: одна попытка direct с пустой пометкой');
+    check($r['stderr'] === '', 'ok: stderr пуст');
+
+    // ---- Редирект: final_url — итоговый адрес
+    $r = $run([$base . '/redirect', '--out', $tmp . '/r.html', '--no-wayback', '--no-chrome']);
+    check($r['rc'] === 0 && ($r['report']['final_url'] ?? '') === $base . '/ok', 'redirect: final_url после редиректа');
+
+    // ---- HTTP-отказ → браузерный UA (перебор способов)
+    $r = $run([$base . '/forbid', '--out', $tmp . '/f.html', '--no-wayback', '--no-chrome']);
+    check($r['rc'] === 0 && ($r['report']['method'] ?? '') === 'direct-browser' && str_contains((string)file_get_contents($tmp . '/f.html'), 'Статья для браузера'), 'forbid: 403 → direct-browser отдал страницу');
+    check($notes($r['report']) === 'direct=;direct-browser=' && ($r['report']['attempts'][0]['status'] ?? 0) === 403, 'forbid: попытки direct 403, direct-browser 200');
+
+    // ---- JS-challenge без chrome и архива: все способы мимо, код 1; секрет прокси не выводится;
+    //      TLS-ошибка на варианте схемы не даёт ложный hint
+    $r = $run([$base . '/challenge', '--no-wayback', '--no-chrome', '--proxy', 'http://user:SECRET@127.0.0.1:1'], ['PATH' => pathOnly($tmp . '/nobin')]);
+    check($r['rc'] === 1 && ($r['report']['ok'] ?? true) === false && ($r['report']['method'] ?? null) === null && ($r['report']['out'] ?? null) === null, 'challenge: код 1, ok=false, method=null, out=null');
+    check(($r['report']['proxy_available'] ?? false) === true, 'challenge: proxy_available=true при --proxy');
+    check(str_contains($notes($r['report']), 'direct=challenge') && str_contains($notes($r['report']), 'direct-browser=challenge') && str_contains($notes($r['report']), 'direct-variant-1=curl errno 35') && str_contains($notes($r['report']), 'proxy=curl errno 7'), 'challenge: перебор direct → direct-browser → вариант схемы → прокси');
+    check(str_contains($notes($r['report']), 'jina=curl errno 7'), 'challenge: jina через прокси после JS-пометки');
+    check(!str_contains($r['stdout'], 'SECRET') && !str_contains($r['stderr'], 'SECRET'), 'challenge: учётные данные прокси не попадают в stdout/stderr');
+    check(($r['report']['hint'] ?? null) === null, 'challenge: TLS-ошибка на варианте схемы не даёт hint');
+
+    // ---- JS-challenge: headless Chrome отдаёт DOM (фейковый бинарник в PATH)
+    $dom = '<html><body><h1>Rendered by chrome</h1></body></html>';
+    $outC = $tmp . '/chrome.html';
+    $r = $run([$base . '/challenge', '--out', $outC, '--no-wayback'], ['PATH' => pathWith(fakeChromeDir($tmp, $dom))]);
+    check($r['rc'] === 0 && ($r['report']['method'] ?? '') === 'chrome' && file_get_contents($outC) === $dom, 'challenge: method=chrome, тело — DOM из chrome');
+    $methods = array_column($r['report']['attempts'] ?? [], 'method');
+    check(in_array('chrome', $methods, true) && !in_array('jina', $methods, true) && !in_array('wayback', $methods, true), 'challenge: chrome до jina, без wayback после успеха');
+
+    // ---- Chrome не помог: попытка зафиксирована, код 1
+    $r = $run([$base . '/challenge', '--no-wayback'], ['PATH' => pathWith(fakeChromeDir($tmp, ''))]);
+    check($r['rc'] === 1 && str_contains($notes($r['report']), 'chrome=chrome exit 1'), 'challenge: chrome exit 1 в attempts, код 1');
+
+    // ---- JS-оболочка и пустое тело — отказ с пометкой
+    $r = $run([$base . '/shell', '--no-wayback', '--no-chrome'], ['PATH' => pathOnly($tmp . '/nobin')]);
+    check($r['rc'] === 1 && str_starts_with($notes($r['report']), 'direct=js-shell'), 'shell: пометка js-shell');
+    $r = $run([$base . '/empty', '--no-wayback', '--no-chrome'], ['PATH' => pathOnly($tmp . '/nobin')]);
+    check($r['rc'] === 1 && str_starts_with($notes($r['report']), 'direct=empty body'), 'empty: пометка empty body');
+
+    // ---- 404 — не успех и не перебор до конца: попытки с HTTP-отказами, код 1
+    $r = $run([$base . '/nope', '--no-wayback', '--no-chrome'], ['PATH' => pathOnly($tmp . '/nobin')]);
+    check($r['rc'] === 1 && ($r['report']['ok'] ?? true) === false && str_starts_with($notes($r['report']), 'direct=;direct-browser=;direct-variant-1=curl errno 35'), '404: варианты перебраны, код 1');
+    check(($r['report']['hint'] ?? null) === null, '404: hint нет');
+
+    // ---- Флаги не глотают следующий аргумент; --out по умолчанию в /tmp
+    $r = $run(['--no-wayback', '--no-chrome', $base . '/ok'], ['PATH' => pathOnly($tmp . '/nobin')]);
+    check($r['rc'] === 0 && ($r['report']['url'] ?? '') === $base . '/ok' && str_starts_with((string)($r['report']['out'] ?? ''), '/tmp/wrf_') && str_ends_with((string)($r['report']['out'] ?? ''), '.html'), 'flags: флаги перед URL, out по умолчанию /tmp/wrf_<hash>.html');
+    if (is_file((string)($r['report']['out'] ?? ''))) {
+        unlink((string)$r['report']['out']);
+    }
+} finally {
+    stopFixtureServer($server);
+    putenv('PATH=' . $path0);
+    rmrf($tmp);
+}
+
+testFinish('fetch');

@@ -15,12 +15,10 @@ jobs:
       - uses: shivammathur/setup-php@v2
         with:
           php-version: '8.4'
-          extensions: curl
+          extensions: curl, mbstring
       - name: Check PHP syntax
         run: |
-          php -l WrfClient.php
-          php -l scripts/fetch.php
-          php -l scripts/search.php
           php -l tests/run.php
+          php -l tests/fixtures/router.php
       - name: Run offline tests
         run: php tests/run.php

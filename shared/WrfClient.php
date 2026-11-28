@@ -1,0 +1,644 @@
+<?php
+
+declare(strict_types=1);
+
+/**
+ * WrfClient — общий клиент web-research-fallback (перебор способов доступа к недоступным сайтам).
+ *
+ * PHP 8.4+, ext-curl, без composer-зависимостей. Общий код — в shared/, скрипты — в scripts/.
+ * Секреты: только конфиг проекта (.web-research-fallback.config.json) или рантайм-env
+ * (WEB_RESEARCH_FALLBACK_PROXY, WEB_RESEARCH_FALLBACK_CONFIG); в stdout, логи и отчёты
+ * значения прокси и ключей не выводятся.
+ */
+final class WrfClient
+{
+    public const UA = 'Mozilla/5.0 (research; web-research-fallback)';
+    public const UA_BROWSER = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36';
+    /** UA для headless Chrome: должен совпадать с платформой/версией реального
+     *  браузера, иначе JS-challenge фингерпринтит несоответствие (проверено:
+     *  Win/126 → оболочка 2.4 КБ, Linux/146 → 589 КБ контента). Строка из news-web. */
+    public const CHROME_UA = 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36';
+    /** Полный набор заголовков браузера: некоторые WAF смотрят не только на UA. */
+    public const BROWSER_HEADERS = [
+        'Accept' => 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+        'Accept-Language' => 'ru-RU,ru;q=0.9,en;q=0.8',
+        'Sec-Fetch-Dest' => 'document',
+        'Sec-Fetch-Mode' => 'navigate',
+        'Sec-Fetch-Site' => 'none',
+        'Sec-Fetch-User' => '?1',
+        'Upgrade-Insecure-Requests' => '1',
+        'sec-ch-ua' => '"Chromium";v="126", "Google Chrome";v="126", "Not.A/Brand";v="24"',
+        'sec-ch-ua-mobile' => '?0',
+        'sec-ch-ua-platform' => '"Windows"',
+    ];
+    /** Конфиг проекта: дотфайл в корне проекта, где используется навык. */
+    public const CONFIG_NAME = '.web-research-fallback.config.json';
+    /** Прокси из окружения (поверх конфига). */
+    public const ENV_PROXY = 'WEB_RESEARCH_FALLBACK_PROXY';
+    /** Явный путь к конфигу (поверх поиска). */
+    public const ENV_CONFIG = 'WEB_RESEARCH_FALLBACK_CONFIG';
+    /** Официальная страница установки сертификатов НУЦ Минцифры (Госуслуги — портал Минцифры). */
+    public const RU_CA_INSTALL_URL = 'https://www.gosuslugi.ru/crt';
+    private const CHALLENGE_MARKERS = ['just a moment', 'client challenge', 'checking your browser', 'enable javascript and cookies', 'access denied', 'enablejs', 'js-challenge-loader', 'servicepipe.tech'];
+    /** Пометки попытки, после которых страница считается отданной только браузеру. */
+    public const JS_NOTES = ['challenge', 'js-shell', 'empty body'];
+    /** Движки поиска в порядке auto: ddg раньше bing — bing нестабилен (отдаёт случайные
+     *  результаты с кодом 200; проверено 2026-11-28, references/methods.md). */
+    public const ENGINES = ['tavily', 'brave', 'jina', 'ddg', 'bing'];
+
+    /** @var array<string,array> кэш прочитанных конфигов: путь → содержимое */
+    private static array $configCache = [];
+
+    /* ---------- Конфиг и секреты ---------- */
+
+    /**
+     * Путь конфига: env WEB_RESEARCH_FALLBACK_CONFIG → первый существующий файл при подъёме
+     * от каталога запуска, затем от каталога навыка. null — конфига нет.
+     * $cwd и $skillDir — точки начала поиска (по умолчанию: текущий каталог и корень навыка).
+     */
+    public static function configPath(?string $cwd = null, ?string $skillDir = null): ?string
+    {
+        $env = getenv(self::ENV_CONFIG);
+        if ($env !== false && $env !== '') {
+            return $env;
+        }
+        foreach (self::configDirs($cwd, $skillDir) as $dir) {
+            if (is_file($dir . '/' . self::CONFIG_NAME)) {
+                return $dir . '/' . self::CONFIG_NAME;
+            }
+        }
+        return null;
+    }
+
+    /** Каталоги поиска конфига снизу вверх: от каталога запуска, затем от каталога навыка; без повторов. */
+    public static function configDirs(?string $cwd = null, ?string $skillDir = null): array
+    {
+        $dirs = [];
+        $cwd = $cwd ?? getcwd();
+        foreach ([$cwd !== false ? $cwd : null, $skillDir ?? dirname(__DIR__)] as $start) {
+            $dir = $start;
+            while (is_string($dir) && $dir !== '' && !in_array($dir, $dirs, true)) {
+                $dirs[] = $dir;
+                $parent = dirname($dir);
+                if ($parent === $dir) {
+                    break;
+                }
+                $dir = $parent;
+            }
+        }
+        return $dirs;
+    }
+
+    /** Найденный конфиг для отчёта: путь существует — путь; иначе null (env с несуществующим путём — тоже null). */
+    public static function foundConfigPath(): ?string
+    {
+        $p = self::configPath();
+        return $p !== null && is_file($p) ? $p : null;
+    }
+
+    /** Конфиг навыка целиком (proxy + ключи поисковых API); пустой массив — конфига нет. */
+    public static function config(): array
+    {
+        $p = self::configPath();
+        if ($p === null || !is_file($p)) {
+            return [];
+        }
+        if (isset(self::$configCache[$p])) {
+            return self::$configCache[$p];
+        }
+        $d = json_decode((string)file_get_contents($p), true);
+        if (!is_array($d)) {
+            fwrite(STDERR, "⚠️  конфиг не читается как JSON-объект: {$p}\n");
+            $d = [];
+        }
+        return self::$configCache[$p] = $d;
+    }
+
+    public static function configKey(string $key): ?string
+    {
+        $v = self::config()[$key] ?? null;
+        $v = is_string($v) ? trim($v) : '';
+        return $v !== '' ? $v : null;
+    }
+
+    /** Сброс кэша конфига (после записи файла тем же процессом). */
+    public static function flushConfigCache(): void
+    {
+        self::$configCache = [];
+    }
+
+    /** Прокси: --proxy → env WEB_RESEARCH_FALLBACK_PROXY → конфиг проекта. null если нет. */
+    public static function loadProxy(?string $explicit = null): ?string
+    {
+        if ($explicit !== null && $explicit !== '') {
+            return $explicit;
+        }
+        $env = getenv(self::ENV_PROXY);
+        if ($env !== false && trim($env) !== '') {
+            return trim(trim($env), "\"'");
+        }
+        $v = self::config()['proxy'] ?? '';
+        $v = is_string($v) ? trim(trim($v), "\"'") : '';
+        return $v !== '' ? $v : null;
+    }
+
+    /**
+     * Конфиг с секретом должен быть закрыт .gitignore репозитория, где он лежит.
+     * git check-ignore; иначе пополняем .gitignore корня репозитория именем файла
+     * (не значением). Конфига нет или он вне git-репозитория — защищать нечего, true.
+     * Предупреждения — в STDERR.
+     */
+    public static function ensureConfigIgnored(?string $path = null): bool
+    {
+        $p = realpath($path ?? (self::configPath() ?? ''));
+        if ($p === false || !is_file($p)) {
+            return true;
+        }
+        $out = [];
+        exec('git -C ' . escapeshellarg(dirname($p)) . ' rev-parse --show-toplevel 2>/dev/null', $out, $rc);
+        if ($rc !== 0 || !isset($out[0]) || trim($out[0]) === '') {
+            return true;
+        }
+        $top = trim($out[0]);
+        $rel = ltrim(substr($p, strlen($top)), '/');
+        exec('git -C ' . escapeshellarg($top) . ' check-ignore -q -- ' . escapeshellarg($rel) . ' 2>/dev/null', $o2, $rc2);
+        if ($rc2 === 0) {
+            return true;
+        }
+        $gi = $top . '/.gitignore';
+        $entry = basename($p);
+        $lines = is_file($gi) ? array_map('trim', file($gi, FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES)) : [];
+        if (in_array($entry, $lines, true)) {
+            return true;
+        }
+        $content = is_file($gi) ? rtrim((string)file_get_contents($gi)) . "\n" : '';
+        if (file_put_contents($gi, $content . $entry . "\n") === false) {
+            fwrite(STDERR, "⚠️  конфиг {$p} не закрыт .gitignore: нет записи в {$gi}\n");
+            return false;
+        }
+        fwrite(STDERR, "⚠️  .gitignore пополнен записью {$entry}: {$gi}\n");
+        return false;
+    }
+
+    /* ---------- Сеть ---------- */
+
+    /**
+     * GET/POST через curl; прокси любой схемы (http/https/socks) поддерживает CURLOPT_PROXY.
+     * @param string|null $data тело POST
+     * @param array<string,string> $headers заголовки
+     * @return array{body:string,status:int,note:string,url:string}
+     */
+    public static function fetch(string $url, ?string $proxy = null, string $ua = self::UA, int $timeout = 20, ?string $data = null, array $headers = []): array
+    {
+        $ch = curl_init($url);
+        $hdrs = $headers;
+        if ($data !== null && !isset($hdrs['Content-Type'])) {
+            $hdrs['Content-Type'] = 'application/x-www-form-urlencoded';
+        }
+        $curlHeaders = [];
+        foreach ($hdrs as $k => $v) {
+            $curlHeaders[] = "$k: $v";
+        }
+        curl_setopt_array($ch, [
+            CURLOPT_RETURNTRANSFER => true,
+            CURLOPT_FOLLOWLOCATION => true,
+            CURLOPT_TIMEOUT => $timeout,
+            CURLOPT_CONNECTTIMEOUT => min(15, $timeout),
+            CURLOPT_USERAGENT => $ua,
+            CURLOPT_HTTPHEADER => $curlHeaders,
+        ]);
+        if ($proxy !== null && $proxy !== '') {
+            curl_setopt($ch, CURLOPT_PROXY, $proxy);
+        }
+        if ($data !== null) {
+            curl_setopt($ch, CURLOPT_POST, true);
+            curl_setopt($ch, CURLOPT_POSTFIELDS, $data);
+        }
+        $body = curl_exec($ch);
+        $status = (int)curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
+        $effective = (string)curl_getinfo($ch, CURLINFO_EFFECTIVE_URL);
+        $errno = curl_errno($ch);
+        // curl_close() не нужен с PHP 8.0 (deprecated в 8.5): handle освобождается при выходе.
+        unset($ch);
+        if ($body === false) {
+            // сообщение curl может содержать адрес прокси — в отчёт только errno
+            return ['body' => '', 'status' => 0, 'note' => 'curl errno ' . $errno, 'url' => $url];
+        }
+        return ['body' => (string)$body, 'status' => $status, 'note' => $status === 0 ? 'curl errno ' . $errno : '', 'url' => $effective];
+    }
+
+    /* ---------- Детекторы отказов ---------- */
+
+    public static function isChallenge(string $body): bool
+    {
+        $head = strtolower(substr($body, 0, 4000));
+        foreach (self::CHALLENGE_MARKERS as $m) {
+            if (str_contains($head, $m)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** JS-оболочка: 200 и тело есть, но контент рендерится только браузером
+     *  (TASS: 1.8 КБ с div#root против 619 КБ DOM с результатами). */
+    public static function isJsShell(string $body): bool
+    {
+        return strlen($body) < 5000 && (bool)preg_match('~<div id="(root|app|__next)"~', $body);
+    }
+
+    /** Пометка попытки по телу и статусу: challenge / js-shell / empty body / note curl. */
+    public static function attemptNote(array $r): string
+    {
+        if (self::isChallenge($r['body'])) {
+            return 'challenge';
+        }
+        if (self::isJsShell($r['body'])) {
+            return 'js-shell';
+        }
+        if ($r['status'] === 200 && $r['body'] === '') {
+            return 'empty body';
+        }
+        return (string)($r['note'] ?? '');
+    }
+
+    /** Движок отказал из-за отсутствия ключа в конфиге (повтор через прокси бессмыслен). */
+    public static function isConfigMissing(string $note): bool
+    {
+        return (bool)preg_match('~^no [a-z_]+ in config$~', $note);
+    }
+
+    /** Смена схемы http/https: legacy-сайты только по http или битый TLS.
+     *  www-вариант не нужен: CURLOPT_FOLLOWLOCATION сам следует редиректам www. */
+    public static function urlVariants(string $url): array
+    {
+        if (!preg_match('~^(https?)://(.*)$~', $url, $m)) {
+            return [];
+        }
+        [, $scheme, $rest] = $m;
+        $other = $scheme === 'https' ? 'http' : 'https';
+        return ["$other://{$rest}"];
+    }
+
+    /** Сетевая ошибка (DNS/connect/timeout): типична для исходящих блокировок из РФ;
+     *  вариации UA/схемы на том же способе бессмысленны — сразу прокси. */
+    public static function isNetworkError(string $note): bool
+    {
+        return (bool)preg_match('/curl errno (6|7|28)\b/', $note);
+    }
+
+    /** TLS-отказ (errno 60 и род.): российские сайты на сертификатах НУЦ Минцифры,
+     *  которых нет в дефолтном trust store. Лечится системной установкой сертификатов,
+     *  а не прокси: доверие к сертификату проверяется локально. */
+    public static function isTlsError(string $note): bool
+    {
+        return (bool)preg_match('/curl errno (35|51|58|60|77|80|82|83|90|91)\b/', $note);
+    }
+
+    /* ---------- Headless Chrome ---------- */
+
+    /** Headless Chrome для JS-челленджей (приём из skills/news-web t-invest-agent). */
+    public static function chromeBin(): ?string
+    {
+        foreach (['google-chrome', 'google-chrome-stable', 'chromium', 'chromium-browser'] as $bin) {
+            $out = [];
+            exec('command -v ' . escapeshellarg($bin) . ' 2>/dev/null', $out, $rc);
+            if ($rc === 0 && isset($out[0]) && trim($out[0]) !== '') {
+                return trim($out[0]);
+            }
+        }
+        return null;
+    }
+
+    /** Headless Chrome --dump-dom. Прокси не передаётся: chrome не умеет авторизованный прокси,
+     *  а адрес с учётными данными в аргументе виден в списке процессов. */
+    public static function chromeFetch(string $url, int $timeoutMs = 30000): array
+    {
+        $bin = self::chromeBin();
+        if ($bin === null) {
+            return ['body' => '', 'status' => 0, 'note' => 'no chrome binary', 'url' => $url];
+        }
+        $cmd = escapeshellarg($bin) . ' --headless=new --disable-gpu --disable-blink-features=AutomationControlled'
+            . ' --window-size=1920,1080 --user-agent=' . escapeshellarg(self::CHROME_UA)
+            . ' --dump-dom --timeout=' . (int)$timeoutMs . ' ' . escapeshellarg($url) . ' 2>/dev/null';
+        $lines = [];
+        exec($cmd, $lines, $rc);
+        $body = implode("\n", $lines);
+        if ($rc !== 0 || $body === '') {
+            return ['body' => '', 'status' => 0, 'note' => 'chrome exit ' . $rc, 'url' => $url];
+        }
+        return ['body' => $body, 'status' => 200, 'note' => '', 'url' => $url];
+    }
+
+    /* ---------- Wayback ---------- */
+
+    /** Ближайший снапшот Wayback (API обычно доступен напрямую). */
+    public static function waybackSnapshot(string $url): ?string
+    {
+        $r = self::fetch('https://archive.org/wayback/available?url=' . rawurlencode($url));
+        return $r['status'] === 200 ? self::parseWaybackAvailable($r['body']) : null;
+    }
+
+    /** URL ближайшего снапшота из ответа archive.org/wayback/available; null — снапшота нет. */
+    public static function parseWaybackAvailable(string $json): ?string
+    {
+        $d = json_decode($json, true);
+        $snap = is_array($d) ? ($d['archived_snapshots']['closest'] ?? null) : null;
+        return is_array($snap) && !empty($snap['available']) && is_string($snap['url'] ?? null) ? $snap['url'] : null;
+    }
+
+    /* ---------- Поисковые движки: сеть ---------- */
+
+    /** Поиск через lite.duckduckgo.com/lite/ (POST q=). @return array{results:?array,status:int,note:string} */
+    public static function ddgLite(string $query, ?string $proxy = null, int $limit = 10): array
+    {
+        $r = self::fetch('https://lite.duckduckgo.com/lite/', $proxy, self::UA, 20, http_build_query(['q' => $query]));
+        if ($r['status'] !== 200 || $r['body'] === '') {
+            return ['results' => null, 'status' => $r['status'], 'note' => $r['note']];
+        }
+        $out = self::parseDdgLite($r['body'], $limit);
+        return ['results' => $out ?: null, 'status' => 200, 'note' => ''];
+    }
+
+    /** Brave Search API: свой индекс, JSON, ключ X-Subscription-Token. */
+    public static function braveSearch(string $query, ?string $proxy = null, int $limit = 10): array
+    {
+        $key = self::configKey('brave_api_key');
+        if ($key === null) {
+            return ['results' => null, 'status' => 0, 'note' => 'no brave_api_key in config'];
+        }
+        $r = self::fetch('https://api.search.brave.com/res/v1/web/search?q=' . rawurlencode($query) . '&count=' . $limit, $proxy, self::UA, 25, null, ['X-Subscription-Token' => $key, 'Accept' => 'application/json']);
+        if ($r['status'] !== 200) {
+            return ['results' => null, 'status' => $r['status'], 'note' => $r['note']];
+        }
+        $out = self::parseBrave($r['body'], $limit);
+        return ['results' => $out ?: null, 'status' => 200, 'note' => ''];
+    }
+
+    /** Tavily: search API для агентов, ключ Bearer. */
+    public static function tavilySearch(string $query, ?string $proxy = null, int $limit = 10): array
+    {
+        $key = self::configKey('tavily_api_key');
+        if ($key === null) {
+            return ['results' => null, 'status' => 0, 'note' => 'no tavily_api_key in config'];
+        }
+        $body = json_encode(['query' => $query, 'max_results' => $limit, 'search_depth' => 'basic']);
+        $r = self::fetch('https://api.tavily.com/search', $proxy, self::UA, 30, $body, ['Authorization' => 'Bearer ' . $key, 'Content-Type' => 'application/json']);
+        if ($r['status'] !== 200) {
+            return ['results' => null, 'status' => $r['status'], 'note' => $r['note']];
+        }
+        $out = self::parseTavily($r['body'], $limit);
+        return ['results' => $out ?: null, 'status' => 200, 'note' => ''];
+    }
+
+    /** Jina s.jina.ai: поиск для агентов; из РФ direct = 451, только через прокси.
+     *  Поиск требует ключ (401 без него); reader r.jina.ai — без ключа. */
+    public static function jinaSearch(string $query, ?string $proxy = null, int $limit = 10): array
+    {
+        $key = self::configKey('jina_api_key');
+        if ($key === null) {
+            return ['results' => null, 'status' => 0, 'note' => 'no jina_api_key in config'];
+        }
+        if ($proxy === null) {
+            return ['results' => null, 'status' => 0, 'note' => 'jina requires proxy (451 from RU)'];
+        }
+        $h = ['Accept' => 'application/json', 'Authorization' => 'Bearer ' . $key];
+        $r = self::fetch('https://s.jina.ai/' . rawurlencode($query), $proxy, self::UA, 40, null, $h);
+        if ($r['status'] !== 200) {
+            return ['results' => null, 'status' => $r['status'], 'note' => $r['note']];
+        }
+        $out = self::parseJina($r['body'], $limit);
+        return ['results' => $out ?: null, 'status' => 200, 'note' => ''];
+    }
+
+    /** Поиск Bing: серверный HTML, рынок ru-RU обязателен (без него словари).
+     *  URL органики лежит в редиректе /ck/a?…u=a1<base64url>. */
+    public static function bingSearch(string $query, ?string $proxy = null, int $limit = 10): array
+    {
+        $url = 'https://www.bing.com/search?q=' . rawurlencode($query) . '&mkt=ru-RU&setlang=ru';
+        $r = self::fetch($url, $proxy, self::UA_BROWSER, 25);
+        if ($r['status'] !== 200 || $r['body'] === '') {
+            return ['results' => null, 'status' => $r['status'], 'note' => $r['note']];
+        }
+        $out = self::parseBing($r['body'], $limit);
+        return ['results' => $out ?: null, 'status' => 200, 'note' => ''];
+    }
+
+    /* ---------- Поисковые движки: разбор выдачи (чистые функции) ---------- */
+
+    /**
+     * @return list<array{title:string,url:string,snippet:string}>
+     */
+    public static function parseDdgLite(string $html, int $limit = 10): array
+    {
+        $out = [];
+        preg_match_all('~<a(?=[^>]*class=["\']result-link["\'])[^>]*href=["\']([^"\']+)["\'][^>]*>(.*?)</a>~s', $html, $mm, PREG_SET_ORDER);
+        foreach ($mm as $m) {
+            $out[] = ['title' => trim((string)preg_replace('/\s+/', ' ', strip_tags($m[2]))), 'url' => self::ddgTarget($m[1]), 'snippet' => ''];
+        }
+        preg_match_all('~class=["\']result-snippet["\'][^>]*>(.*?)</td>~s', $html, $sn, PREG_SET_ORDER);
+        foreach ($sn as $i => $s) {
+            if (isset($out[$i])) {
+                $out[$i]['snippet'] = mb_substr(trim((string)preg_replace('/\s+/', ' ', strip_tags($s[1]))), 0, 300);
+            }
+        }
+        return array_slice($out, 0, $limit);
+    }
+
+    /** Ссылка ddg: прямая, протокол-относительная (//…) или обёртка /l/?uddg=<encoded>. */
+    public static function ddgTarget(string $href): string
+    {
+        if (str_starts_with($href, '//')) {
+            $href = 'https:' . $href;
+        }
+        $host = (string)parse_url($href, PHP_URL_HOST);
+        if (str_ends_with(strtolower($host), 'duckduckgo.com')) {
+            parse_str((string)parse_url($href, PHP_URL_QUERY), $q);
+            if (isset($q['uddg']) && is_string($q['uddg']) && $q['uddg'] !== '') {
+                return $q['uddg'];
+            }
+        }
+        return $href;
+    }
+
+    /**
+     * @return list<array{title:string,url:string,snippet:string}>
+     */
+    public static function parseBing(string $html, int $limit = 10): array
+    {
+        $out = [];
+        preg_match_all('~<li class="b_algo".*?</li>~s', $html, $bm, PREG_SET_ORDER);
+        foreach ($bm as $b0) {
+            if (!preg_match('~<h2[^>]*>.*?<a[^>]*href="([^"]+)"[^>]*>(.*?)</a>~s', $b0[0], $m)) {
+                continue;
+            }
+            $snippet = '';
+            if (preg_match('~<p[^>]*>(.*?)</p>~s', $b0[0], $p)) {
+                $snippet = mb_substr(trim((string)preg_replace('/\s+/', ' ', strip_tags($p[1]))), 0, 300);
+            }
+            $out[] = [
+                'title' => trim((string)preg_replace('/\s+/', ' ', strip_tags($m[2]))),
+                'url' => self::bingTarget(html_entity_decode($m[1], ENT_QUOTES)),
+                'snippet' => $snippet,
+            ];
+            if (count($out) >= $limit) {
+                break;
+            }
+        }
+        return $out;
+    }
+
+    /** URL источника из ссылки Bing: прямой либо редирект /ck/a?…u=a1<base64url>. */
+    public static function bingTarget(string $href): string
+    {
+        if (preg_match('/[?&]u=a1([^&"]+)/', $href, $u)) {
+            $dec = base64_decode(strtr($u[1], '-_', '+/'), true);
+            if ($dec !== false && preg_match('~^https?://~', $dec)) {
+                return $dec;
+            }
+        }
+        return $href;
+    }
+
+    /**
+     * @return list<array{title:string,url:string,snippet:string}>
+     */
+    public static function parseBrave(string $json, int $limit = 10): array
+    {
+        $d = json_decode($json, true);
+        $out = [];
+        foreach ((is_array($d) ? ($d['web']['results'] ?? []) : []) as $it) {
+            $out[] = ['title' => (string)($it['title'] ?? ''), 'url' => (string)($it['url'] ?? ''), 'snippet' => mb_substr((string)($it['description'] ?? ''), 0, 300)];
+        }
+        return array_slice($out, 0, $limit);
+    }
+
+    /**
+     * @return list<array{title:string,url:string,snippet:string}>
+     */
+    public static function parseTavily(string $json, int $limit = 10): array
+    {
+        $d = json_decode($json, true);
+        $out = [];
+        foreach ((is_array($d) ? ($d['results'] ?? []) : []) as $it) {
+            $out[] = ['title' => (string)($it['title'] ?? ''), 'url' => (string)($it['url'] ?? ''), 'snippet' => mb_substr((string)($it['content'] ?? ''), 0, 300)];
+        }
+        return array_slice($out, 0, $limit);
+    }
+
+    /**
+     * @return list<array{title:string,url:string,snippet:string}>
+     */
+    public static function parseJina(string $json, int $limit = 10): array
+    {
+        $d = json_decode($json, true);
+        $out = [];
+        foreach (array_slice((is_array($d) ? ($d['data'] ?? []) : []), 0, $limit) as $it) {
+            $out[] = ['title' => (string)($it['title'] ?? ''), 'url' => (string)($it['url'] ?? ''), 'snippet' => mb_substr((string)($it['description'] ?? $it['content'] ?? ''), 0, 300)];
+        }
+        return $out;
+    }
+
+    /* ---------- Сервисы, отдающие тело ---------- */
+
+    /** Tavily extract: тело страницы через их рендер; нужен ключ, из РФ — прокси. */
+    public static function tavilyExtract(string $url, ?string $proxy = null): ?array
+    {
+        $key = self::configKey('tavily_api_key');
+        if ($key === null) {
+            return null;
+        }
+        $r = self::fetch('https://api.tavily.com/extract', $proxy, self::UA, 40, json_encode(['urls' => [$url]]), ['Content-Type' => 'application/json', 'Authorization' => 'Bearer ' . $key]);
+        if ($r['status'] !== 200) {
+            return null;
+        }
+        $raw = self::parseTavilyExtract($r['body']);
+        return $raw === null ? null : ['body' => $raw, 'status' => 200];
+    }
+
+    /** raw_content первой ссылки из ответа api.tavily.com/extract; null — тела нет (или короче 500 байт). */
+    public static function parseTavilyExtract(string $json): ?string
+    {
+        $d = json_decode($json, true);
+        $raw = is_array($d) ? ($d['results'][0]['raw_content'] ?? null) : null;
+        return is_string($raw) && strlen($raw) >= 500 ? $raw : null;
+    }
+
+    /** Jina r.jina.ai: reader, рендерит JS и отдаёт markdown; из РФ только прокси. */
+    public static function jinaReader(string $url, ?string $proxy = null): array
+    {
+        if ($proxy === null) {
+            return ['body' => '', 'status' => 0, 'note' => 'jina requires proxy (451 from RU)'];
+        }
+        $h = ['Accept' => 'application/json'];
+        $key = self::configKey('jina_api_key');
+        if ($key !== null) {
+            $h['Authorization'] = 'Bearer ' . $key;
+        }
+        $r = self::fetch('https://r.jina.ai/' . $url, $proxy, self::UA, 45, null, $h);
+        if ($r['status'] !== 200) {
+            return ['body' => '', 'status' => $r['status'], 'note' => $r['note']];
+        }
+        $md = self::parseJinaReader($r['body']);
+        return ['body' => $md, 'status' => 200, 'note' => $md === '' ? 'empty reader content' : ''];
+    }
+
+    /** markdown статьи из ответа r.jina.ai (data.content или data.markdown); '' — пусто. */
+    public static function parseJinaReader(string $json): string
+    {
+        $d = json_decode($json, true);
+        if (!is_array($d)) {
+            return '';
+        }
+        $data = is_array($d['data'] ?? null) ? $d['data'] : [];
+        return (string)($data['content'] ?? $data['markdown'] ?? '');
+    }
+
+    /* ---------- CLI ---------- */
+
+    /**
+     * Разбор простых CLI-аргументов: позиционные + --key value / --flag.
+     * $flags — имена опций без значения (boolean true), даже если дальше идёт не `--`.
+     * @return array{0:list<string>,1:array<string,string|bool>}
+     */
+    public static function argv(array $argv, array $flags = []): array
+    {
+        $pos = [];
+        $opt = [];
+        $n = count($argv);
+        for ($i = 1; $i < $n; $i++) {
+            $a = $argv[$i];
+            if (str_starts_with($a, '--')) {
+                $k = substr($a, 2);
+                if (!in_array($k, $flags, true) && $i + 1 < $n && !str_starts_with($argv[$i + 1], '--')) {
+                    $opt[$k] = $argv[++$i];
+                } else {
+                    $opt[$k] = true;
+                }
+            } else {
+                $pos[] = $a;
+            }
+        }
+        return [$pos, $opt];
+    }
+
+    /** Целая опция ≥ $min; не задана — $default; задана неверно (флаг без значения, не число, меньше $min) — null. */
+    public static function intOpt(array $opt, string $key, int $default, int $min = 1): ?int
+    {
+        if (!array_key_exists($key, $opt)) {
+            return $default;
+        }
+        $v = $opt[$key];
+        if (!is_string($v) || !preg_match('/^\d{1,9}$/', trim($v))) {
+            return null;
+        }
+        $int = (int)trim($v);
+        return $int >= $min ? $int : null;
+    }
+
+    /** JSON-отчёт в stdout (без секретов). */
+    public static function emit(array $report): void
+    {
+        echo json_encode($report, JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES), "\n";
+    }
+}
