@@ -4,8 +4,8 @@ description: "Доступ к сайтам, которые не открываю
 license: MIT
 package: https://github.com/prikotov/web-research-fallback
 version: 0.1.0
-updated: 2026-11-29 07:17 UTC
-hash: 4f5e3873bd7fb130c62d880c472d46b340dd7cc8597a652c5d5d276d889b5350
+updated: 2026-11-29 08:31 UTC
+hash: 3273ba01afae0739b9cb29f1f97c3c97a88e19554600296e5ef97966398a79ab
 ---
 
 # Web Research Fallback
@@ -31,6 +31,10 @@ JS-challenge («Just a moment», «Client Challenge»). Не делай выво
 сам через `yt-dlp` (раздел «Видео»).
 
 Навык не нужен, когда страница открылась обычным запросом.
+
+Граница: навык **получает** тело источника (файл в `/tmp`), но не разбирает его. Извлечение
+текста статьи, метаданных, тезисов — задача навыка разбора (в этом проекте — `knowledge-extraction`):
+передай ему полученный файл.
 
 ## Как использовать
 
