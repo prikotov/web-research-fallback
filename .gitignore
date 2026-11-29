@@ -14,5 +14,7 @@
 # OS
 .DS_Store
 Thumbs.db
-# Own config with secrets
+# Конфиг с секретами живёт в корне проекта-потребителя, не в репозитории навыка;
+# запись закрывает случай, когда его положили сюда при разработке
+.web-research-fallback.config.json
 .wrf_config.json
