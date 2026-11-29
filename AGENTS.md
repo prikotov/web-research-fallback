@@ -87,6 +87,11 @@ results[{title,url,snippet}], attempts[{engine,method,status,note}], config, err
   останов — SIGTERM всей группе (proc_open с `create_new_session`); тест проверяет, что
   процессов не осталось. Тесты ретранслятора — на поддельных upstream-прокси фикстур
   (`tests/fixtures/upstream-proxy.php`, `upstream-socks5.php`), без сети.
+- Останов ретранслятора — по pid из его строки готовности, не из `proc_get_status`: на раннере
+  GitHub Actions pid из proc_get_status оказался промежуточным процессом (CI падал на «процессы
+  не остались», локально — нет). Воспроизвести окружение CI локально: `podman run --rm -v
+  <skill-dir>:/src/web-research-fallback -w /src/web-research-fallback php:8.4-cli`
+  (`docker-php-ext-install pcntl`; там нет node и git — тесты отмечают это как SKIP).
 - Для каждого скрипта — тест зеркально пути: `scripts/x.php` → `tests/scripts/x.php`,
   `shared/WrfClient.php` → `tests/shared/wrfclient.php`; регистрируй в `tests/run.php`.
   Тесты офлайн: сеть — localhost-сервер фикстур, chrome — фейковый бинарник в PATH,

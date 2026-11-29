@@ -1,8 +1,8 @@
 # Changelog
 
-## 0.1.0 — 2026-11-29 03:45 UTC
+## 0.1.0 — 2026-11-29 03:46 UTC
 
-hash: c1a470939c33dbf11053562573f0a68accc8f3a7034f1e5886b6ff12d6ddced3
+hash: 593a80b94d83009c9cc4404886a1a206abb4ae3c22388283208b5c75ece7cb0d
 
 - Первый выпуск. Проверка по чеклисту skill-creator и доработка формы и кода.
 - PR: #5
@@ -67,7 +67,7 @@ hash: c1a470939c33dbf11053562573f0a68accc8f3a7034f1e5886b6ff12d6ddced3
 - Решение: `chrome-proxy` — Chrome через локальный ретранслятор прокси без авторизации
   (`shared/WrfRelay.php`, `scripts/relay.php`: upstream http/https с Basic-auth, socks5 с
   логином и паролем; слушает 127.0.0.1 на случайном порту; адрес upstream — только через env;
-  ветка pcntl на соединение, останов всей группой). Проверено на реальном прокси: YouTube
+  ветка pcntl на соединение; останов — по pid из строки готовности, с ожиданием и SIGKILL). Проверено на реальном прокси: YouTube
   через Chrome — DOM 1,3 МБ за 6,5 с (без прокси — таймаут).
 - Решение: `playwright` / `playwright-proxy` — рендер через Playwright (`scripts/playwright-render.cjs`):
   движки chrome → chromium → firefox → webkit, без `--enable-automation`, UA под версию
