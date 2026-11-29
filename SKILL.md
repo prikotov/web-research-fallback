@@ -5,7 +5,7 @@ license: MIT
 package: https://github.com/prikotov/web-research-fallback
 version: 0.1.1
 updated: 2026-11-29 09:30 UTC
-hash: 3ba02347995a00277e35bbe12378f4a95622bc9c1fc928db45e39485c495b933
+hash: 87fa34ad3a861ad72afef012a74646a749bb5647fd4c51dfa42688197426ce3c
 ---
 
 # Web Research Fallback
@@ -76,7 +76,6 @@ curl --config <path> -sS -L -m 20 -o /tmp/page.html -w '%{http_code} %{size_down
 | `429` | лимит по IP или бот-фильтр | через прокси → Шаг 3 → Шаг 5 |
 | `200`, в теле маркеры JS-заглушки | нужен браузер | Шаг 3 |
 | `200`, тело пустое или `< 5 КБ` с `<div id="root"` / `id="app"` | JS-оболочка | Шаг 3 |
-
 | `401` | бот-фильтр или закрытый раздел | браузеры не помогают → Шаг 5 |
 | `404`, `410`, `5xx` | удалено или сломано | Шаг 5 |
 | `200` с телом | готово | разбирать файл |
