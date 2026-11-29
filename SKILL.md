@@ -5,7 +5,7 @@ license: MIT
 package: https://github.com/prikotov/web-research-fallback
 version: 0.1.0
 updated: 2026-11-29 06:00 UTC
-hash: 8fe7cb32910a1da43437263cb5ef3493df191a867ebdbcf8a70e2554f10b7fa8
+hash: 3e861b0212ac394e7264f6f5aa36c989a60474384f2424b790c6fd07fbfb625e
 ---
 
 # Web Research Fallback

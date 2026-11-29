@@ -107,10 +107,13 @@ ln -s /path/to/web-research-fallback /path/to/shared/skills/web-research-fallbac
 ### tool-conf.php — конфиг для curl, yt-dlp, jina, tavily
 
 ```bash
-# профиль браузера + прокси из конфига проекта; печатает путь к файлу 0600
-php scripts/tool-conf.php --tool curl
+# 1) профиль браузера + прокси из конфига проекта; в ответе — только путь к файлу 0600
+php scripts/tool-conf.php --tool curl          # → {"ok":true,"path":"/tmp/wrf_curl_xxx.conf","proxy":true}
 
+# 2) путь подставляется в curl: пароль прокси читает curl из файла, агент его не видит
 curl --config /tmp/wrf_curl_xxx.conf -sS -L -m 20 -o /tmp/page.html -w '%{http_code} %{size_download}\n' "https://example.com/"
+
+# 3) удалить файл
 rm /tmp/wrf_curl_xxx.conf
 ```
 
