@@ -4,8 +4,8 @@ description: "Доступ к сайтам, которые не открываю
 license: MIT
 package: https://github.com/prikotov/web-research-fallback
 version: 0.1.0
-updated: 2026-11-29 08:31 UTC
-hash: 3273ba01afae0739b9cb29f1f97c3c97a88e19554600296e5ef97966398a79ab
+updated: 2026-11-29 09:04 UTC
+hash: 5ad4754a5d0635ec2fcfe5ab0d450b5df02b97f7b94a6e2ee8b53415aec303c3
 ---
 
 # Web Research Fallback
@@ -78,8 +78,10 @@ curl --config <path> -sS -L -m 20 -o /tmp/page.html -w '%{http_code} %{size_down
 | `200`, тело пустое или `< 5 КБ` с `<div id="root"` / `id="app"` | JS-оболочка | Шаг 3 |
 
 Успех — это содержимое (заголовок, текст), а не код `200`: SPA отдаёт curl'у оболочку и для
-существующей статьи, и для несуществующей. Доверяй только DOM из браузера; `200` с оболочкой
-в сумме 80 КБ может оказаться страницей 404 (проверено 29.11 на Medium).
+существующей статьи, и для несуществующей. Доверяй только DOM из браузера. Если в DOM — страница
+ошибки (`<title>Ошибка</title>`, «404», «Not Found», нет заголовка статьи) при коде `200`, это
+диагноз `404`: страницы нет, Wayback не нужен, зафиксируй «страница не существует» (проверено
+29.11 на TASS и Medium).
 | `401` | бот-фильтр или закрытый раздел | браузеры не помогают → Шаг 5 |
 | `404`, `410`, `5xx` | удалено или сломано | Шаг 5 |
 | `200` с телом | готово | разбирать файл |
@@ -118,14 +120,14 @@ php <skill-dir>/scripts/render.php "URL" --proxy --out /tmp/page.html
 `relay not started` — ретранслятор для прокси не запустился.
 
 ```bash
-# TASS: curl получает JS-оболочку, Chrome — полный DOM
-php <skill-dir>/scripts/chrome.php "https://tass.ru/ekonomika/27998251" --out /tmp/tass.html
+# curl получил JS-заглушку или оболочку, прямой маршрут работает → браузер напрямую
+php <skill-dir>/scripts/chrome.php "https://example.com/article" --out /tmp/page.html
 
-# Finam: 403 и challenge для curl, Chrome проходит
-php <skill-dir>/scripts/chrome.php "https://www.finam.ru/publications/item/dolya-fizlits-v-birzhevykh-torgakh-aktsiyami-v-oktyabre-sostavila-69-20251110-2119/"
+# прямой маршрут заблокирован (таймаут), прокси живой → браузер только через прокси
+php <skill-dir>/scripts/chrome.php "https://example.com/article" --proxy --out /tmp/page.html
 
-# Сайт, заблокированный из РФ (прямой маршрут — таймаут): curl и браузер — только через прокси
-php <skill-dir>/scripts/chrome.php "https://www.bbc.com/news" --proxy
+# chrome.php вернул заглушку → другой инструмент, через тот же маршрут
+php <skill-dir>/scripts/render.php "https://example.com/article" --proxy --out /tmp/page.html
 ```
 
 Порядок браузеров: `chrome.php` → `chrome.php --proxy` → `render.php` → `render.php --proxy`.
