@@ -1,8 +1,8 @@
 # Changelog
 
-## 0.1.0 — 2026-11-29 02:14 UTC
+## 0.1.0 — 2026-11-29 02:36 UTC
 
-hash: 746b25300538508fdc10bc1af87546c00e2bd819615f07328f11370d58ab2d2c
+hash: 083561faf3746bd3bfb14a40bdb9ff2ad8c2d188ca9e2ac67f44e46c8769eae5
 
 - Первый выпуск. Проверка по чеклисту skill-creator и доработка формы и кода.
 - PR: #5
@@ -44,8 +44,10 @@ hash: 746b25300538508fdc10bc1af87546c00e2bd819615f07328f11370d58ab2d2c
   `--engine` проверяется до сети; список флагов в `WrfClient::argv`.
 - Прочее: `attempts[]` по движкам в `search.php`; тело jina/tavily сохраняется в `.md`;
   прокси не передаётся в chrome — проверено на локальном Basic-auth прокси: Chrome не
-  присылает Proxy-Authorization ни из аргумента, ни из env, а схему `https` у прокси в env
-  трактует как http (таблица — `references/methods.md`);
+  присылает Proxy-Authorization ни из аргумента, ни из env (проектное решение Chromium:
+  `proxy_config_service_linux.cc`, bug 16709), а схему `https` у прокси в env трактует
+  как http; обход локальным ретранслятором проверен на реальном прокси (таблица —
+  `references/methods.md`);
   archive.org/wayback/available — https; разбор выдачи вынесен в чистые функции
   `WrfClient::parse*` и покрыт фикстурами реальной выдачи ddg lite и bing.
 

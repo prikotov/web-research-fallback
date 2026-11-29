@@ -14,6 +14,9 @@
 | archive.ph / archive.today | 000 и direct, и proxy из РФ | недоступен; в перебор не добавлен |
 | sberbank.ru, gosuslugi.ru, digital.gov.ru | TLS errno 60 без российских CA в trust store | системная установка сертификатов НУЦ Минцифры (gosuslugi.ru/crt); прокси не лечит |
 | web.archive.org (снапшоты) | 429 при частых запросах | прокси; снапшоты бывают в cp1251 — декодировать по charset |
+| stackoverflow.com | JS-challenge всеми способами (direct, прокси, chrome); jina — пустой markdown (28.11) | не открывается; ответы искать на зеркалах/других сайтах |
+| superuser.com | JS-challenge direct и chrome; jina — 5,7 КБ markdown с ответами (28.11) | jina |
+| raw.githubusercontent.com | 200 direct (28.11) — исходники Chromium и документация | direct |
 
 ## Поисковые движки
 
@@ -23,7 +26,7 @@
 | api.search.brave.com/res/v1/web/search | доступен, нужен X-Subscription-Token | да, движок brave (ключ в конфиге) |
 | s.jina.ai (поиск) | direct 451; без ключа 401 | да, движок jina: ключ + прокси |
 | r.jina.ai (reader) | direct 451; через прокси 200 markdown без ключа | да, способ jina в fetch.php |
-| lite.duckduckgo.com/lite/ POST q= | 200, релевантно (25.11 и 28.11); ссылки прямые (обёртка `uddg=` не встретилась, но декодируется) | да, движок ddg — первый среди движков без ключа |
+| lite.duckduckgo.com/lite/ POST q= | 200, релевантно (25.11 и 28.11); ссылки прямые (обёртка `uddg=` не встретилась, но декодируется). 28.11: после 5–6 запросов подряд — 202 без результатов (rate limit), результаты не парсятся | да, движок ddg — первый среди движков без ключа; серия запросов — с паузой |
 | bing.com/search с mkt=ru-RU&setlang=ru | 200, серверный HTML; URL источников в редиректах `/ck/a?…u=a1<base64url>`. Нестабилен: 25.11 релевантно; 28.11 на тот же запрос — 2 прогона случайных результатов, 2 релевантных | да, движок bing — в auto после ddg |
 | bing.com/search без mkt | 200, но рынок по умолчанию en | нет: нерелевантно для русских запросов |
 | google.com/search | enablejs; Chrome рендерит, но URL в шифрованных /goto-токенах | нет: URL источников не извлечь |
@@ -62,7 +65,18 @@ Chrome-способ включается автоматически при по�
 ## Chrome и прокси (проверено 2026-11-28, Google Chrome 157, Linux)
 
 Опыт: локальный HTTP-прокси с Basic-auth на 127.0.0.1; смотрели, приходит ли к прокси
-заголовок Proxy-Authorization. Второй опыт — реальный https-прокси с паролем.
+заголовок Proxy-Authorization (полный журнал: 12 и 16 запросов, ни одного с заголовком).
+Второй опыт — реальный https-прокси с паролем.
+
+Первоисточники (проверено 2026-11-28):
+
+- Chromium, `net/proxy_resolution/proxy_config_service_linux.cc`, функция `FixupProxyHostScheme`
+  (применяется к `http_proxy`, `https_proxy`, `all_proxy`): схема отбрасывается (`host.find("://")`),
+  затем `LOG(WARNING) << "Proxy authentication parameters ignored, see bug 16709"` —
+  учётные данные вырезаются, остаётся хост.
+- Chromium, `net/docs/proxy.md`, раздел «Proxy credentials in manual proxy settings»:
+  «Chrome does not implement this, and will not use any credentials embedded in the proxy
+  settings. Proxy authentication will instead go through the ordinary flow to find credentials.»
 
 | Как задан прокси | Прокси с паролем | Прокси без пароля |
 |---|---|---|
@@ -74,17 +88,22 @@ Chrome-способ включается автоматически при по�
 
 Выводы:
 
-- Авторизованный прокси в headless Chrome `--dump-dom` не работает: учётные данные
-  Chrome не берёт ни из аргумента, ни из переменных окружения. Обход — ответ на 407
-  через протокол управления браузером (CDP), как делают Playwright и Puppeteer
-  (не проверялось); это вне способа chrome.
+- Авторизованный прокси в headless Chrome `--dump-dom` не работает напрямую:
+  учётные данные Chrome не берёт ни из аргумента, ни из переменных окружения
+  (это проектное решение Chromium, bug 16709).
 - `chromeFetch` прокси не передаёт. Адрес с учётными данными в аргументе к тому же
   виден в списке процессов.
-- Прокси без авторизации Chrome использует — через env или аргумент. Способ
-  chrome-proxy не реализован: потребность не подтверждена (JS-challenge сайты
-  берутся direct chrome; рендер с зарубежным IP даёт jina через прокси). Если
-  понадобится: прокси без пароля передавать через env (без утечки в список
-  процессов), https-прокси — только аргументом.
+- Обходы:
+  - Локальный ретранслятор без авторизации (Chrome → 127.0.0.1 → ретранслятор добавляет
+    Proxy-Authorization → https-прокси). Проверено 2026-11-28 на реальном прокси
+    (https + Basic): Chrome с `--proxy-server=http://127.0.0.1:<port>` получил YouTube
+    (DOM 1,3 МБ за 7,5 с; без прокси — таймаут 20 с) и example.com по http и https.
+  - Ответ на 407 через протокол управления браузером (CDP: `page.authenticate` в Puppeteer,
+    `proxy.username/password` в Playwright) — вне `--dump-dom`, не проверялось.
+  - Расширение с `webRequest.onAuthRequired` — не проверялось.
+- Способ chrome-proxy в навыке не реализован: потребность не подтверждена (JS-challenge
+  сайты берутся direct chrome; рендер с зарубежным IP даёт jina через прокси).
+  Если понадобится — через ретранслятор: он работает и для прокси с паролем, и без.
 
 ## Внутри-сайтовый поиск
 
