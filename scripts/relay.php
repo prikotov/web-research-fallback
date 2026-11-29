@@ -4,7 +4,7 @@ declare(strict_types=1);
 
 /**
  * relay.php — локальный ретранслятор прокси без авторизации (механика — shared/WrfRelay.php).
- * Служебный скрипт: его запускает и останавливает fetch.php для способа chrome-proxy.
+ * Служебный скрипт: его запускает и останавливает chrome.php (--proxy).
  *
  *   WRF_RELAY_UPSTREAM=https://user:pass@proxy-host:port php <skill-dir>/scripts/relay.php [--listen 127.0.0.1:0]
  *

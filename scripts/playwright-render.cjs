@@ -4,7 +4,7 @@
 /**
  * playwright-render.cjs — рендер URL браузерным движком через Playwright.
  *
- * Служебный скрипт: вызывается из scripts/fetch.php (способы playwright / playwright-proxy).
+ * Служебный скрипт: вызывается из scripts/render.php.
  * Движки по порядку: google chrome (channel, системный браузер, без загрузки) → chromium → firefox → webkit;
  * первый успешный. Авторизацию прокси берёт на себя Playwright (ответ на 407 через протокол управления).
  *

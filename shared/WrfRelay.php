@@ -60,7 +60,7 @@ final class WrfRelay
         pcntl_signal(SIGCHLD, SIG_IGN);
         pcntl_signal(SIGPIPE, SIG_IGN);
         // SIGTERM: завершить всю свою группу (ветки соединений) и себя. Группа своя — только если
-        // процесс лидер группы (proc_open с create_new_session из fetch.php); иначе — только выйти,
+        // процесс лидер группы (proc_open с create_new_session из chrome.php); иначе — только выйти,
         // чтобы не задеть группу терминала, из которой ретранслятор запустили вручную.
         $stop = static function (): void {
             pcntl_signal(SIGTERM, SIG_DFL);
