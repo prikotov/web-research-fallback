@@ -4,8 +4,8 @@ description: "Доступ к сайтам, которые не открываю
 license: MIT
 package: https://github.com/prikotov/web-research-fallback
 version: 0.1.0
-updated: 2026-11-28 14:45 UTC
-hash: d3725985580c36d9be48773e920f4854f408ba463fea94ababd703cf2a9e340e
+updated: 2026-11-29 02:14 UTC
+hash: 746b25300538508fdc10bc1af87546c00e2bd819615f07328f11370d58ab2d2c
 ---
 
 # Web Research Fallback

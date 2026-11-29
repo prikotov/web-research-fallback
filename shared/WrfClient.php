@@ -310,8 +310,9 @@ final class WrfClient
         return null;
     }
 
-    /** Headless Chrome --dump-dom. Прокси не передаётся: chrome не умеет авторизованный прокси,
-     *  а адрес с учётными данными в аргументе виден в списке процессов. */
+    /** Headless Chrome --dump-dom. Прокси не передаётся: Chrome не берёт учётные данные прокси
+     *  ни из аргумента, ни из env (references/methods.md, 2026-11-28), а адрес с учётными
+     *  данными в аргументе виден в списке процессов. */
     public static function chromeFetch(string $url, int $timeoutMs = 30000): array
     {
         $bin = self::chromeBin();
