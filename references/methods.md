@@ -14,8 +14,9 @@
 | archive.ph / archive.today | 000 и direct, и proxy из РФ | недоступен; в перебор не добавлен |
 | sberbank.ru, gosuslugi.ru, digital.gov.ru | TLS errno 60 без российских CA в trust store | системная установка сертификатов НУЦ Минцифры (gosuslugi.ru/crt); прокси не лечит |
 | web.archive.org (снапшоты) | 429 при частых запросах | прокси; снапшоты бывают в cp1251 — декодировать по charset |
-| medium.com | direct: таймаут (errno 28) | curl через прокси, 84 КБ за 16 с (28.11) |
 | bloomberg.com | 200, крупный DOM (7,3 МБ) | direct (28.11) |
+| linkedin.com, bbc.com/news | direct: таймаут (исходящая блокировка); через прокси 200 (28.11) | curl через прокси с браузерным профилем; браузер — только `--proxy` |
+| medium.com | SPA: curl'у через прокси — 200 с JS-оболочкой 84 КБ и для существующего поста, и для несуществующего; браузер показывает настоящий DOM (в т.ч. 404) (29.11) | браузер через прокси; `200` с оболочкой содержанием не считать |
 | reuters.com | curl: 401 на все способы; headless-браузеры — заглушка 1,5 КБ (`cmsg`) | способ не найден (28.11) |
 | stackoverflow.com | JS-challenge всеми способами (direct, прокси, chrome); jina — пустой markdown (28.11) | не открывается; ответы искать на зеркалах/других сайтах |
 | superuser.com | JS-challenge direct и chrome; jina — 5,7 КБ markdown с ответами (28.11) | jina |

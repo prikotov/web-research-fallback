@@ -4,8 +4,8 @@ description: "Доступ к сайтам, которые не открываю
 license: MIT
 package: https://github.com/prikotov/web-research-fallback
 version: 0.1.0
-updated: 2026-11-29 07:14 UTC
-hash: bceb90a05a2e10611915ca4eb56c00a4cbb3b931ea7da44af83da8d15d8b2bc3
+updated: 2026-11-29 07:17 UTC
+hash: 4f5e3873bd7fb130c62d880c472d46b340dd7cc8597a652c5d5d276d889b5350
 ---
 
 # Web Research Fallback
@@ -72,6 +72,10 @@ curl --config <path> -sS -L -m 20 -o /tmp/page.html -w '%{http_code} %{size_down
 | `429` | лимит по IP или бот-фильтр | через прокси → Шаг 3 → Шаг 5 |
 | `200`, в теле маркеры JS-заглушки | нужен браузер | Шаг 3 |
 | `200`, тело пустое или `< 5 КБ` с `<div id="root"` / `id="app"` | JS-оболочка | Шаг 3 |
+
+Успех — это содержимое (заголовок, текст), а не код `200`: SPA отдаёт curl'у оболочку и для
+существующей статьи, и для несуществующей. Доверяй только DOM из браузера; `200` с оболочкой
+в сумме 80 КБ может оказаться страницей 404 (проверено 29.11 на Medium).
 | `401` | бот-фильтр или закрытый раздел | браузеры не помогают → Шаг 5 |
 | `404`, `410`, `5xx` | удалено или сломано | Шаг 5 |
 | `200` с телом | готово | разбирать файл |
@@ -116,8 +120,8 @@ php <skill-dir>/scripts/chrome.php "https://tass.ru/ekonomika/27998251" --out /t
 # Finam: 403 и challenge для curl, Chrome проходит
 php <skill-dir>/scripts/chrome.php "https://www.finam.ru/publications/item/dolya-fizlits-v-birzhevykh-torgakh-aktsiyami-v-oktyabre-sostavila-69-20251110-2119/"
 
-# Сайт, заблокированный из РФ: только через прокси
-php <skill-dir>/scripts/chrome.php "https://medium.com/@anthropic/reasoning-models-guide-using-alpha-cpc-beta-for-ai-integrations-b80bfbf7aec5" --proxy
+# Сайт, заблокированный из РФ (прямой маршрут — таймаут): curl и браузер — только через прокси
+php <skill-dir>/scripts/chrome.php "https://www.bbc.com/news" --proxy
 ```
 
 Порядок браузеров: `chrome.php` → `chrome.php --proxy` → `render.php` → `render.php --proxy`.
