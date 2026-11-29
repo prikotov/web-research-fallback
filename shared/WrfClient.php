@@ -883,38 +883,7 @@ final class WrfClient
         return ['body' => $body, 'status' => 200, 'note' => '', 'url' => $url, 'engine' => isset($d['engine']) ? (string)$d['engine'] : null];
     }
 
-    /* ---------- Видео: yt-dlp ---------- */
-
-    /** Хосты видеохостингов: для них перебор способов не нужен — содержимое даёт yt-dlp. */
-    public const VIDEO_HOSTS = ['youtube.com', 'youtu.be', 'youtube-nocookie.com', 'rutube.ru', 'vimeo.com', 'dailymotion.com', 'vkvideo.ru', 'coub.com', 'twitch.tv'];
-    /** Хосты, где видео определяется путём. */
-    public const VIDEO_HOSTS_BY_PATH = ['vk.com' => '/video', 'ok.ru' => '/video'];
-
-    /** Адрес видеохостинга (ролик, а не страница сайта). */
-    public static function isVideoUrl(string $url): bool
-    {
-        $host = strtolower((string)parse_url($url, PHP_URL_HOST));
-        $path = (string)parse_url($url, PHP_URL_PATH);
-        foreach (self::VIDEO_HOSTS as $h) {
-            if ($host === $h || str_ends_with($host, '.' . $h)) {
-                return true;
-            }
-        }
-        foreach (self::VIDEO_HOSTS_BY_PATH as $h => $prefix) {
-            if (($host === $h || str_ends_with($host, '.' . $h)) && str_starts_with($path, $prefix)) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    /** yt-dlp из PATH или null. */
-    public static function ytdlpBin(): ?string
-    {
-        $out = [];
-        exec('command -v yt-dlp 2>/dev/null', $out, $rc);
-        return $rc === 0 && isset($out[0]) && trim($out[0]) !== '' ? trim($out[0]) : null;
-    }
+    /* ---------- Сторонние инструменты ---------- */
 
     /** Стереть учётные данные и адрес прокси из текста (сообщения об ошибках внешних программ). */
     public static function maskProxy(string $text, ?string $proxy): string
@@ -1033,197 +1002,35 @@ final class WrfClient
     }
 
     /**
-     * Содержимое видеоролика через yt-dlp: метаданные → markdown; субтитры скачивает сам навык.
-     *
-     * yt-dlp отдаёт подписанные URL субтитров (requested_subtitles), но сам часто не может их
-     * скачать без browser-impersonation (YouTube отвечает 429). Поэтому файлы субтитров, которые
-     * yt-dlp успел записать, используются, а остальные скачиваются по URL цепочкой $downloader
-     * (curl → браузеры). Языки перебираются в порядке запроса; автоперевод бывает заблокирован
-     * («Sorry…», 429) — тогда берётся следующий язык (обычно оригинал), и пометка это указывает.
-     *
-     * Прокси — через конфиг-файл с правами 0600 во временном каталоге, не через аргументы.
-     * @param callable|null $downloader fn(string $url): array{body:string,status:int,note:string,method:string}
-     * @param string $workDir каталог для конфига и субтитров (удаляет вызывающая сторона)
-     * @param string $langs приоритет языков через запятую; «origin» — язык ролика (по умолчанию origin,ru,en:
-     *                    оригинал точнее для цитат, перевод делает агент)
-     * @return array{body:string,status:int,note:string,url:string,engine:?string}
+     * Конфиг-файл с адресом прокси для стороннего инструмента (yt-dlp, curl): секрет остаётся
+     * в файле с правами 0600, агент получает только путь. Вызывающий удаляет файл после использования.
+     * @return array{ok:bool,path:?string,error:?string}
      */
-    public static function ytdlpExtract(string $url, ?string $proxy, int $timeout, string $workDir, ?callable $downloader = null, string $langs = 'origin,ru,en'): array
+    public static function toolConfig(string $tool, ?string $proxy = null): array
     {
-        $bin = self::ytdlpBin();
-        if ($bin === null) {
-            return ['body' => '', 'status' => 0, 'note' => 'yt-dlp not available', 'url' => $url, 'engine' => null];
+        $proxy ??= self::loadProxy();
+        if ($proxy === null) {
+            return ['ok' => false, 'path' => null, 'error' => 'no proxy: set proxy in .web-research-fallback.config.json or --proxy'];
         }
-        if (!is_dir($workDir) && !@mkdir($workDir, 0700, true) && !is_dir($workDir)) {
-            return ['body' => '', 'status' => 0, 'note' => 'yt-dlp: work dir not created', 'url' => $url, 'engine' => null];
+        if (self::proxyParts($proxy) === null) {
+            return ['ok' => false, 'path' => null, 'error' => 'proxy is not an http/https/socks5 URL'];
         }
-        $conf = $workDir . '/yt-dlp.conf';
-        $cfg = "--no-playlist\n";
-        if ($proxy !== null) {
-            // в конфиге yt-dlp имя опции — с «--»: без него «proxy <url>» станет позиционным аргументом (адресом видео)
-            $cfg .= '--proxy ' . str_replace(["\r", "\n"], '', $proxy) . "\n";
-        }
-        if (@file_put_contents($conf, $cfg) === false) {
-            return ['body' => '', 'status' => 0, 'note' => 'yt-dlp: config not written', 'url' => $url, 'engine' => null];
-        }
-        chmod($conf, 0600);
-        $socket = max(5, min($timeout, 20));
-        $cmd = escapeshellarg($bin)
-            . ' --config-location ' . escapeshellarg($conf)
-            . ' --skip-download --sub-langs "ru,en" --write-auto-subs'
-            . ' --socket-timeout ' . $socket . ' --no-progress --no-warnings --ignore-config'
-            . ' --print-json --paths ' . escapeshellarg($workDir) . ' -o "%(id)s.%(ext)s" ' . escapeshellarg($url) . ' 2>&1';
-        $proc = proc_open($cmd, [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes);
-        if (!is_resource($proc)) {
-            @unlink($conf);
-            return ['body' => '', 'status' => 0, 'note' => 'yt-dlp: process not started', 'url' => $url, 'engine' => null];
-        }
-        fclose($pipes[0]);
-        stream_set_blocking($pipes[1], false);
-        stream_set_blocking($pipes[2], false);
-        $deadline = microtime(true) + $timeout * 3;
-        $buffer = '';
-        while (true) {
-            $buffer .= (string)stream_get_contents($pipes[1]) . (string)stream_get_contents($pipes[2]);
-            $st = proc_get_status($proc);
-            if (!$st['running']) {
-                $buffer .= (string)stream_get_contents($pipes[1]) . (string)stream_get_contents($pipes[2]);
-                break;
-            }
-            if (microtime(true) > $deadline) {
-                proc_terminate($proc, SIGKILL);
-                break;
-            }
-            usleep(100000);
-        }
-        fclose($pipes[1]);
-        fclose($pipes[2]);
-        proc_close($proc);
-        @unlink($conf);
-        $lines = preg_split('~\r?\n~', rtrim($buffer)) ?: [];
-        $meta = null;
-        foreach (array_reverse($lines) as $l) {
-            $d = json_decode((string)$l, true);
-            if (is_array($d) && isset($d['id'])) {
-                $meta = $d;
-                break;
-            }
-        }
-        if ($meta === null) {
-            $err = '';
-            foreach (array_reverse($lines) as $l) {
-                $l = trim((string)$l);
-                if ($l !== '' && !str_starts_with($l, '{')) {
-                    $err = $l;
-                    break;
-                }
-            }
-            $err = mb_substr(self::maskProxy(preg_replace('~\x1b\[[0-9;]*m~', '', $err), $proxy), 0, 200);
-            return ['body' => '', 'status' => 0, 'note' => 'yt-dlp: ' . ($err !== '' ? $err : 'no output'), 'url' => $url, 'engine' => null];
-        }
-
-        // Субтитры скачивает сам навык (yt-dlp без browser-impersonation получает 429). Кандидаты — в порядке $langs
-        // (по умолчанию оригинал → ru → en), внутри языка ручные дорожки раньше автоматических; автопереводы
-        // (код вида «ru-en») не пробуем — YouTube блокирует их чаще всего, а перевод надёжнее сделать из транскрипта.
-        $manual = is_array($meta['subtitles'] ?? null) ? $meta['subtitles'] : [];
-        $auto = is_array($meta['automatic_captions'] ?? null) ? $meta['automatic_captions'] : [];
-        $origin = strtolower((string)($meta['language'] ?? ''));
-        $pickTrack = static function (array $tracks, string $lang): ?array {
-            $list = $tracks[$lang] ?? null;
-            if (!is_array($list) || $list === []) {
-                return null;
-            }
-            foreach (['vtt', 'json3'] as $ext) {
-                foreach ($list as $t) {
-                    if (is_array($t) && ($t['ext'] ?? '') === $ext && is_string($t['url'] ?? null) && $t['url'] !== '') {
-                        return ['ext' => $ext, 'url' => $t['url']];
-                    }
-                }
-            }
-            $t = $list[0] ?? null;
-            return is_array($t) && is_string($t['url'] ?? null) && $t['url'] !== '' ? ['ext' => (string)($t['ext'] ?? 'vtt'), 'url' => $t['url']] : null;
+        $clean = str_replace(["\r", "\n", '"'], '', $proxy);
+        $content = match ($tool) {
+            'ytdlp' => "--proxy {$clean}\n",
+            'curl' => "proxy = \"{$clean}\"\n",
+            default => null,
         };
-        $candidates = [];
-        $order = [];
-        foreach (preg_split('~\s*,\s*~', (string)$langs) ?: [] as $want) {
-            $want = strtolower(trim((string)$want));
-            if ($want === 'origin') {
-                $want = $origin;
-            }
-            if ($want !== '' && !in_array($want, $order, true)) {
-                $order[] = $want;
-            }
+        if ($content === null) {
+            return ['ok' => false, 'path' => null, 'error' => 'unknown tool: expected ytdlp or curl'];
         }
-        foreach ($order as $l) {
-            if ($l === '' || str_contains((string)$l, '-')) {
-                continue;
-            }
-            $tr = $pickTrack($manual, (string)$l);
-            if ($tr === null) {
-                $tr = $pickTrack($auto, (string)$l);
-                if ($tr !== null) {
-                    $tr['kind'] = 'авто';
-                }
-            } else {
-                $tr['kind'] = 'ручные';
-            }
-            if ($tr !== null) {
-                $candidates[(string)$l] = $tr;
-            }
+        $dir = sys_get_temp_dir();
+        $path = $dir . '/wrf_' . $tool . '_' . bin2hex(random_bytes(4)) . '.conf';
+        if (@file_put_contents($path, $content) === false) {
+            return ['ok' => false, 'path' => null, 'error' => 'cannot write config'];
         }
-        $transcript = '';
-        $lang = null;
-        $kind = null;
-        $via = null;
-        $failed = [];
-        $downloader ??= static fn (string $u): array => [
-            'method' => $proxy !== null ? 'curl-proxy' : 'curl',
-        ] + self::fetch($u, $proxy, self::UA_BROWSER, max(5, min($timeout, 30)), null, self::BROWSER_HEADERS);
-        foreach ($candidates as $l => $tr) {
-            $r = $downloader($tr['url']);
-            $body = (string)($r['body'] ?? '');
-            if ((int)($r['status'] ?? 0) !== 200 || $body === '') {
-                $failed[] = $l . ':' . ((int)($r['status'] ?? 0) ?: 'error');
-                continue;
-            }
-            $body = self::textFromDom($body);
-            if (!self::isSubtitleBody($body, $tr['ext'])) {
-                // страница «Sorry…», consent или пустой ответ — YouTube блокирует этот трек
-                $failed[] = $l . ':blocked';
-                continue;
-            }
-            $transcript = $tr['ext'] === 'json3' ? self::json3ToText($body) : self::vttToText($body);
-            $lang = (string)$l;
-            $kind = (string)$tr['kind'];
-            $via = (string)($r['method'] ?? 'curl');
-            break;
-        }
-        if ($transcript === '') {
-            $lang = $kind = $via = null;
-        }
-        $title = (string)($meta['title'] ?? '');
-        $date = (string)($meta['upload_date'] ?? '');
-        if (strlen($date) === 8) {
-            $date = substr($date, 0, 4) . '-' . substr($date, 4, 2) . '-' . substr($date, 6, 2);
-        }
-        $dur = (int)($meta['duration'] ?? 0);
-        $duration = $dur > 0 ? sprintf('%d:%02d:%02d', intdiv($dur, 3600), intdiv($dur % 3600, 60), $dur % 60) : '';
-        $origin = (string)($meta['language'] ?? '');
-        $md = "# {$title}\n\n"
-            . '- Автор: ' . (string)($meta['uploader'] ?? ($meta['channel'] ?? '')) . "\n"
-            . '- Дата публикации: ' . $date . "\n"
-            . ($duration !== '' ? '- Длительность: ' . $duration . "\n" : '')
-            . '- Язык ролика: ' . ($origin !== '' ? $origin : 'не указан') . "\n"
-            . '- Адрес: ' . (string)($meta['webpage_url'] ?? $url) . "\n"
-            . '- Источник текста: ' . ($transcript !== ''
-                ? 'субтитры (' . $lang . ($origin === '' ? '' : ($lang !== $origin ? ' — перевод' : ' — оригинал')) . ($kind ? ', ' . $kind : '') . ($via ? ', ' . $via : '') . ')'
-                : 'только метаданные — субтитров нет' . ($failed !== [] ? ' (' . implode(', ', $failed) . ')' : '') . ($candidates === [] ? ' — у ролика нет дорожек' : '')) . "\n\n"
-            . "## Описание\n\n" . trim((string)($meta['description'] ?? '')) . "\n\n"
-            . ($transcript !== '' ? "## Транскрипт ({$lang})\n\n{$transcript}\n" : '');
-        $note = $transcript !== ''
-            ? 'subtitles=' . $lang . ($via ? ' via ' . $via : '') . ($failed !== [] ? '; failed: ' . implode(', ', $failed) : '')
-            : 'no subtitles' . ($failed !== [] ? ': ' . implode(', ', $failed) : '');
-        return ['body' => $md, 'status' => 200, 'note' => $note, 'url' => (string)($meta['webpage_url'] ?? $url), 'engine' => 'yt-dlp'];
+        chmod($path, 0600);
+        return ['ok' => true, 'path' => $path, 'error' => null];
     }
 
     /* ---------- CLI ---------- */

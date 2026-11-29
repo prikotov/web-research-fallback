@@ -48,7 +48,7 @@ foreach ($blocks[1] as $block) {
         }
         if (str_contains($line, 'scripts/')) {
             $cmdLines++;
-            check(preg_match('~^php <skill-dir>/scripts/[a-z]+\.php~', $line) === 1, "skill-md: команда через <skill-dir>/scripts/: {$line}");
+            check(preg_match('~^php <skill-dir>/scripts/[a-z-]+\.php~', $line) === 1, "skill-md: команда через <skill-dir>/scripts/: {$line}");
         }
     }
 }

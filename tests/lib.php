@@ -155,49 +155,6 @@ function pathWithNodeOnly(string $tmp): ?string
     return $dir;
 }
 
-/**
- * Фейковый yt-dlp для PATH: пишет аргументы и содержимое конфига (--config-location) в $WRF_STUB_LOG.args,
- * поведение — по env WRF_STUB_MODE; адреса дорожек — на HTTP-фикстуру $WRF_STUB_FIX:
- *   ok           — ручная дорожка ru по $WRF_STUB_FIX/subs.vtt
- *   urls         — ручная ru заблокирована (subs-blocked.vtt → 429), автоматическая en доступна (subs.vtt)
- *   urls-blocked — обе дорожки отдают 429
- *   nosubs       — дорожек нет; fail — ошибка с адресом прокси в тексте (проверка маскирования)
- * Возвращает каталог, который ставится первым в PATH.
- */
-function fakeYtdlpDir(string $tmp): string
-{
-    $bin = $tmp . '/ytdlp-bin';
-    if (!is_dir($bin)) {
-        mkdir($bin, 0755, true);
-    }
-    $script = <<<'SH'
-#!/bin/sh
-printf '%s\n' "$@" > "$WRF_STUB_LOG.args"
-conf=""; dir=""
-prev=""
-for a in "$@"; do
-  case "$prev" in --config-location) conf="$a";; --paths) dir="$a";; esac
-  prev="$a"
-done
-if [ -n "$conf" ]; then echo "--- config:" >> "$WRF_STUB_LOG.args"; cat "$conf" >> "$WRF_STUB_LOG.args"; fi
-for a in "$@"; do case "$a" in *SECRET*) echo "SECRET-IN-ARGV" >> "$WRF_STUB_LOG.args";; esac; done
-meta='"id":"abc123","title":"Тестовый ролик","uploader":"Канал","upload_date":"20261128","duration":61,"webpage_url":"https://www.youtube.com/watch?v=abc123","description":"Описание ролик"'
-f="$WRF_STUB_FIX"
-case "$WRF_STUB_MODE" in
-  fail) echo "ERROR: [generic] Unable to download webpage: proxy https://u:SECRET@127.0.0.1:1 unreachable" >&2; exit 1;;
-  ok) printf '{%s,"subtitles":{"ru":[{"ext":"vtt","url":"%s/subs.vtt"}]}}' "$meta" "$f";;
-  urls) printf '{%s,"language":"en","subtitles":{"ru":[{"ext":"vtt","url":"%s/subs-blocked.vtt"}]},"automatic_captions":{"en":[{"ext":"json3","url":"%s/nope.json3"},{"ext":"vtt","url":"%s/subs.vtt"}],"ru-en":[{"ext":"vtt","url":"%s/subs.vtt"}]}}' "$meta" "$f" "$f" "$f" "$f";;
-  urls-blocked) printf '{%s,"language":"en","subtitles":{"ru":[{"ext":"vtt","url":"%s/subs-blocked.vtt"}]},"automatic_captions":{"en":[{"ext":"vtt","url":"%s/subs-blocked.vtt"}]}}' "$meta" "$f" "$f";;
-  nosubs) printf '{%s}' "$meta";;
-  *) printf '{%s}' "$meta";;
-esac
-printf '\n'
-SH;
-    file_put_contents($bin . '/yt-dlp', $script . "\n");
-    chmod($bin . '/yt-dlp', 0755);
-    return $bin;
-}
-
 /** PATH с каталогом $dir первым. */
 function pathWith(string $dir): string
 {

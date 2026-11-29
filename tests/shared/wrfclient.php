@@ -241,14 +241,26 @@ try {
     check(WrfClient::browserPlan(true, true, true, false) === [['chrome', false], ['chrome', true]], 'browserPlan: playwright отключён');
     check(WrfClient::browserPlan(false, false, true, true) === [], 'browserPlan: сайт недостижим — браузеры не запускаются');
 
-    // ---- Видео: маршрутизация на yt-dlp
-    check(WrfClient::isVideoUrl('https://www.youtube.com/watch?v=x') && WrfClient::isVideoUrl('https://m.youtube.com/shorts/x') && WrfClient::isVideoUrl('https://youtu.be/x?t=1') && WrfClient::isVideoUrl('https://rutube.ru/video/abc/') && WrfClient::isVideoUrl('https://vimeo.com/123') && WrfClient::isVideoUrl('https://vk.com/video-1_2') && WrfClient::isVideoUrl('https://ok.ru/video/1'), 'isVideoUrl: видеохостинги');
-    check(!WrfClient::isVideoUrl('https://notyoutube.com/x') && !WrfClient::isVideoUrl('https://vk.com/wall-1_2') && !WrfClient::isVideoUrl('https://example.com/watch?v=x') && !WrfClient::isVideoUrl('https://youtube.com.example.com/'), 'isVideoUrl: обычные страницы и подделки хостов — false');
-    $vtt = "WEBVTT\nKind: captions\nLanguage: ru\n\n00:00:00.000 --> 00:00:02.000\nПривет <c> мир</c>\n\n00:00:02.000 --> 00:00:04.000\nПривет мир\nэто <00:00:03.000>тест\n\n00:00:04.000 --> 00:00:06.000\nэто тест\nконец\n";
-    check(WrfClient::vttToText($vtt) === "Привет мир\nэто тест\nконец", 'vttToText: без таймкодов, тегов и повторов раскрывающихся строк');
-    check(WrfClient::vttToText("WEBVTT\n\n1\n00:00:01.000 --> 00:00:02.000\nСтрока &amp; символ\n") === 'Строка & символ', 'vttToText: номер реплики и HTML-сущности');
-    check(WrfClient::vttToText('') === '' && WrfClient::json3ToText('') === '' && WrfClient::json3ToText('{"events":[]}') === '', 'subtitles: пустой ввод — пустая строка');
-    check(WrfClient::json3ToText('{"events":[{"segs":[{"utf8":"Раз "},{"utf8":"два\n"}]},{"segs":[{"utf8":"три\n"}]},{"segs":[{"utf8":"три\n"}]}]}') === "Раз два\nтри", 'json3ToText: сегменты склеиваются, повторы строк убираются');
+    // ---- toolConfig: конфиг с прокси для стороннего инструмента — секрет в файле 0600, наружу только путь
+    putenv('WEB_RESEARCH_FALLBACK_CONFIG=' . $proj . '/' . WrfClient::CONFIG_NAME);
+    file_put_contents($proj . '/' . WrfClient::CONFIG_NAME, '{"proxy":"http://u:SECRET@p.example:3128"}');
+    WrfClient::flushConfigCache();
+    $tc = WrfClient::toolConfig('ytdlp');
+    check($tc['ok'] && is_string($tc['path']) && is_file($tc['path']) && (fileperms($tc['path']) & 0777) === 0600 && file_get_contents($tc['path']) === "--proxy http://u:SECRET@p.example:3128\n" && !str_contains(json_encode($tc), 'SECRET'), 'toolConfig ytdlp: файл 0600 с --proxy, в отчёте только путь');
+    @unlink((string)$tc['path']);
+    $tc = WrfClient::toolConfig('curl');
+    check($tc['ok'] && file_get_contents((string)$tc['path']) === "proxy = \"http://u:SECRET@p.example:3128\"\n", 'toolConfig curl: proxy = "URL"');
+    @unlink((string)$tc['path']);
+    check(WrfClient::toolConfig('git')['ok'] === false && str_contains((string)WrfClient::toolConfig('git')['error'], 'unknown tool'), 'toolConfig: неизвестный инструмент — ошибка');
+    file_put_contents($proj . '/' . WrfClient::CONFIG_NAME, '{}');
+    WrfClient::flushConfigCache();
+    check(WrfClient::toolConfig('ytdlp')['ok'] === false && WrfClient::toolConfig('ytdlp', 'http://x:1')['ok'] === true, 'toolConfig: без прокси — ошибка; явный --proxy работает');
+    foreach (glob(sys_get_temp_dir() . '/wrf_ytdlp_*.conf') ?: [] as $f) {
+        @unlink($f);
+    }
+    file_put_contents($proj . '/' . WrfClient::CONFIG_NAME, '{}');
+    WrfClient::flushConfigCache();
+    putenv('WEB_RESEARCH_FALLBACK_CONFIG=' . $tmp . '/none-' . getmypid());
     $masked = WrfClient::maskProxy('ERROR: proxy https://u:SECRET@ph.example:8443 failed; also ph.example:8443 and http://x:SECRET@ph.example:8443/y', 'https://u:SECRET@ph.example:8443');
     check(!str_contains($masked, 'SECRET') && !str_contains($masked, 'ph.example') && str_contains($masked, '[proxy]'), 'maskProxy: адрес прокси и чужие user:pass@ замаскированы');
     $domWrapper = "<!DOCTYPE html><html><head><meta name=\"color-scheme\" content=\"light dark\"></head><body><pre>WEBVTT\n\n00:00:00.000 --> 00:00:02.000\nA &amp; B\n</pre></body></html>";
@@ -259,7 +271,6 @@ try {
     $masked2 = WrfClient::maskProxy('ERROR: [generic] dp-home:WeiX0eiVie0@www1.example.org: Unsupported proxy URL', 'https://dp-home:WeiX0eiVie0@www1.example.org:8443');
     check(!str_contains($masked2, 'WeiX0eiVie0') && !str_contains($masked2, 'dp-home') && !str_contains($masked2, 'www1.example.org'), 'maskProxy: user:pass@host без схемы и отдельные логин/пароль/хост');
     check(WrfClient::maskProxy('plain', null) === 'plain', 'maskProxy: без прокси текст не меняется');
-    check(WrfClient::ytdlpBin() !== null || true, 'yt-dlp: наличие определяется в рантайме');
 
     // ---- fetch на localhost
     $server = startFixtureServer();

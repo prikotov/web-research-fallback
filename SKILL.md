@@ -4,8 +4,8 @@ description: "Доступ к сайтам, которые не открываю
 license: MIT
 package: https://github.com/prikotov/web-research-fallback
 version: 0.1.0
-updated: 2026-11-29 04:47 UTC
-hash: 6c3a335bc8c4c2bafbb923903bf7c1ef5fda06797e1e284781821e80e3a27fc5
+updated: 2026-11-29 05:15 UTC
+hash: 76b3a1c85866904f48983f8d93c36b293665645ea5ddd7a137cf744e9598fd1e
 ---
 
 # Web Research Fallback
@@ -25,8 +25,11 @@ JS-challenge («Just a moment», «Client Challenge»). Не делай выво
 
 Навык не нужен, когда страница открылась обычным запросом.
 
-Адрес видеохостинга (youtube.com, rutube.ru, vimeo.com…) — тоже сюда: `fetch.php` отдаст
-метаданные ролика и транскрипт субтитров через `yt-dlp`. Нужен сам видеофайл — не сюда.
+Адрес видеохостинга (youtube.com, rutube.ru, vimeo.com…) — не для `fetch.php`: ролик получай
+сам через `yt-dlp` (раздел «Видео»).
+
+Скрипты навыка — примитивы, а не решатели: они прячут секреты и сложность (прокси, ретранслятор,
+разбор субтитров). Что и в каком порядке пробовать — решаешь ты по таблице ниже.
 
 ## Как использовать
 
@@ -38,7 +41,7 @@ JS-challenge («Just a moment», «Client Challenge»). Не делай выво
 → браузер; 404/401/5xx → архив; видео → `yt-dlp`) и сохраняет тело в файл.
 
 ```bash
-php <skill-dir>/scripts/fetch.php URL [--out FILE] [--timeout N] [--proxy URL] [--no-wayback] [--no-chrome] [--no-playwright] [--no-ytdlp] [--subs origin,ru,en]
+php <skill-dir>/scripts/fetch.php URL [--out FILE] [--timeout N] [--proxy URL] [--no-wayback] [--no-chrome] [--no-playwright]
 ```
 
 | Опция | Описание | Значения | По умолчанию |
@@ -50,8 +53,6 @@ php <skill-dir>/scripts/fetch.php URL [--out FILE] [--timeout N] [--proxy URL] [
 | `--no-wayback` | Не ходить в Wayback | флаг | выключено |
 | `--no-chrome` | Не запускать headless Chrome (напрямую и через ретранслятор) | флаг | выключено |
 | `--no-playwright` | Не запускать Playwright | флаг | выключено |
-| `--no-ytdlp` | Не вызывать yt-dlp для видеохостов | флаг | выключено |
-| `--subs` | Приоритет языков субтитров; `origin` — язык ролика | коды через запятую | `origin,ru,en` |
 
 Результат шага: тело страницы — в файле `out`; JSON-отчёт — в stdout.
 
@@ -115,31 +116,26 @@ stdout — JSON; предупреждения — в stderr. Код выхода
 |------|----------|
 | `url` | Адрес, который проверяли |
 | `ok` | Получено ли тело (200 без JS-challenge) |
-| `method` | Каким способом взято: direct / direct-browser / proxy / chrome / chrome-proxy / playwright / playwright-proxy / jina / tavily / yt-dlp / wayback и их вариации |
+| `method` | Каким способом взято: direct / direct-browser / proxy / chrome / chrome-proxy / playwright / playwright-proxy / jina / tavily / wayback и их вариации |
 | `status`, `bytes` | HTTP-статус и размер тела |
-| `out` | Путь к сохранённому телу: `.html`; `.md` для jina, tavily и yt-dlp |
+| `out` | Путь к сохранённому телу: `.html`; `.md` для jina и tavily |
 | `final_url` | Итоговый адрес после редиректов (для цитирования) |
 | `proxy_available` | Был ли прокси в рантайме |
 | `hint` | При TLS-отказе: причина и официальная ссылка установки сертификатов НУЦ Минцифры |
 | `attempts[]` | Каждая попытка: `method`, `status`, `note` (`challenge`, `js-shell`, `empty body`, `curl errno N`, `no snapshot`, `engine=<движок>` для playwright: `chrome` — системный Google Chrome, `chromium` — сборка Playwright, `firefox`, `webkit`; `not available` для недоступного инструмента) |
-| `tools` | Какие инструменты доступны в этом окружении: `chrome`, `relay`, `playwright`, `ytdlp` (true/false) |
-| `diagnosis` | При `ok=false` — тип отказа сайта: `network` (маршрут), `tls` (сертификат), `forbidden` (403), `rate` (429), `js` (JS-заглушка), `auth` (401), `gone` (404/410), `server` (5xx), `video`; при успехе `null` |
+| `tools` | Какие инструменты доступны в этом окружении: `chrome`, `relay`, `playwright` (true/false) |
+| `diagnosis` | При `ok=false` — тип отказа сайта: `network` (маршрут), `tls` (сертификат), `forbidden` (403), `rate` (429), `js` (JS-заглушка), `auth` (401), `gone` (404/410), `server` (5xx); при успехе `null` |
 | `error` | Текст ошибки ввода или `null` |
 
 - `method=chrome` / `chrome-proxy` / `playwright` / `playwright-proxy` / `jina`: тело получено
   рендером (браузер или reader); `-proxy` — с другим exit IP через ваш прокси;
-- `method=yt-dlp`: markdown с метаданными ролика и транскриптом; пометка попытки
-  `subtitles=<язык> via <способ>; failed: <язык>:<причина>` или `no subtitles: <причины>`.
-  По умолчанию берётся оригинал (точные цитаты), перевод на русский — задача агента;
-  нужен другой язык — `--subs ru,origin`. Метаданные без текста — не пересказывать ролик
-  по одному описанию;
 - `method=tavily`: тело — raw_content из tavily extract (нужен ключ в конфиге).
   У jina и tavily тело — markdown, разбирать как markdown, не как HTML.
 - `ok=false` не значит «источника нет»: смотри `attempts` (где сломалось) и
   пробуй другие источники. Цепочку способов скрипт проходит сам;
   порядок и обоснования — в README.
 - `attempts` с `not available` — инструмент не установлен (Chrome, node с модулем playwright,
-  pcntl, yt-dlp): установку решает пользователь, условия — в README.
+  pcntl): установку решает пользователь, условия — в README.
 - `diagnosis` подсказывает, что говорить пользователю: `network`/`tls` — маршрут и доверие
   лечатся настройками машины; `auth`/`gone` — источник закрыт или удалён, ищи другой;
   `js` после всех способов — содержимое не получено, не додумывать.
@@ -161,6 +157,55 @@ stdout — JSON; предупреждения — в stderr. Код выхода
 Каждый перспективный URL открывай через `fetch.php` (шаг 1).
 Заголовки кандидатов сверяй с запросом: движок может отдать нерелевантную выдачу
 с кодом 200 — тогда повтори с другим движком (`--engine`).
+
+## Видео — сам агент через yt-dlp
+
+Ролик — это данные yt-dlp, а не страница. Действуй по шагам; пароль прокси не выводить.
+
+**Шаг 1: конфиг с прокси.** Адрес прокси с паролем останется в файле, ты получишь только путь.
+
+```bash
+php <skill-dir>/scripts/tool-conf.php --tool ytdlp
+```
+
+Результат: JSON `{ok, tool, path, error}`; `path` — файл с правами 0600 (yt-dlp: `--proxy URL`).
+`ok=false` — прокси не настроен: работай без `--config-location` или спроси пользователя.
+
+**Шаг 2: метаданные и дорожки.**
+
+```bash
+yt-dlp --config-location <path> --skip-download --print-json "https://www.youtube.com/watch?v=<id>"
+```
+
+Результат шага: JSON с `title`, `uploader`, `upload_date`, `duration`, `language`, `description`,
+`subtitles` (ручные дорожки) и `automatic_captions` (автоматические) — язык → список форматов с `url`.
+Автопереводы (код вида `ru-en`) не запрашивай: YouTube их блокирует.
+
+**Шаг 3: субтитры.** Сначала оригинал (по нему цитируют; перевод — твоя работа), затем `ru`.
+
+```bash
+yt-dlp --config-location <path> --skip-download --write-subs --write-auto-subs --sub-langs "en,ru" -o "/tmp/%(id)s.%(ext)s" "https://www.youtube.com/watch?v=<id>"
+```
+
+Результат шага: файлы `/tmp/<id>.<язык>.vtt`. Если `HTTP Error 429` (YouTube требует
+browser-impersonation) — возьми `url` дорожки формата `vtt` из JSON шага 2 и скачай сам:
+
+```bash
+php <skill-dir>/scripts/fetch.php "<url-дорожки>" --out /tmp/<id>.en.vtt
+```
+
+`fetch.php` пройдёт direct → прокси с браузерными заголовками; для youtube.com из РФ сработает прокси.
+
+**Шаг 4: текст.**
+
+```bash
+php <skill-dir>/scripts/vtt.php /tmp/<id>.en.vtt --out /tmp/<id>.en.txt
+```
+
+Результат шага: текст без таймкодов, тегов и повторов (файл и JSON `{ok, files[{file,format,lines}], out, chars}`).
+Страница «Sorry…» вместо субтитров — дорожка заблокирована, возьми другой язык.
+
+**Шаг 5: убрать конфиг.** `rm <path>`.
 
 ## Правила для агента
 
