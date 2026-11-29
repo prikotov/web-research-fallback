@@ -155,6 +155,40 @@ function pathWithNodeOnly(string $tmp): ?string
     return $dir;
 }
 
+/**
+ * Фейковый yt-dlp для PATH: пишет аргументы и содержимое конфига (--config-location) в $WRF_STUB_LOG.args,
+ * поведение — по env WRF_STUB_MODE: ok (субтитры ru) | nosubs (только метаданные) | fail.
+ * Возвращает каталог, который ставится первым в PATH.
+ */
+function fakeYtdlpDir(string $tmp): string
+{
+    $bin = $tmp . '/ytdlp-bin';
+    if (!is_dir($bin)) {
+        mkdir($bin, 0755, true);
+    }
+    $script = <<<'SH'
+#!/bin/sh
+printf '%s\n' "$@" > "$WRF_STUB_LOG.args"
+conf=""; dir=""
+prev=""
+for a in "$@"; do
+  case "$prev" in --config-location) conf="$a";; --paths) dir="$a";; esac
+  prev="$a"
+done
+if [ -n "$conf" ]; then echo "--- config:" >> "$WRF_STUB_LOG.args"; cat "$conf" >> "$WRF_STUB_LOG.args"; fi
+for a in "$@"; do case "$a" in *SECRET*) echo "SECRET-IN-ARGV" >> "$WRF_STUB_LOG.args";; esac; done
+case "$WRF_STUB_MODE" in
+  fail) echo "ERROR: [generic] Unable to download webpage: proxy https://u:SECRET@127.0.0.1:1 unreachable" >&2; exit 1;;
+  nosubs) ;;
+  *) printf 'WEBVTT\n\n00:00:00.000 --> 00:00:02.000\nПривет <c> мир</c>\n\n00:00:02.000 --> 00:00:04.000\nПривет мир\nэто тест\n' > "$dir/abc123.ru.vtt";;
+esac
+printf '{"id":"abc123","title":"Тестовый ролик","uploader":"Канал","upload_date":"20261128","duration":61,"webpage_url":"https://www.youtube.com/watch?v=abc123","description":"Описание ролика"}\n'
+SH;
+    file_put_contents($bin . '/yt-dlp', $script . "\n");
+    chmod($bin . '/yt-dlp', 0755);
+    return $bin;
+}
+
 /** PATH с каталогом $dir первым. */
 function pathWith(string $dir): string
 {

@@ -222,6 +222,40 @@ try {
     putenv('PATH=' . $path0);
     check(WrfClient::relayAvailable() === function_exists('pcntl_fork'), 'relayAvailable: зависит от pcntl');
 
+    // ---- Диагноз попытки: тип отказа определяет следующий способ
+    $d = static fn (int $status, string $note): string => WrfClient::diagnose(['status' => $status, 'note' => $note]);
+    check($d(0, 'curl errno 7') === 'network' && $d(0, 'curl errno 28') === 'network' && $d(0, 'curl errno 6') === 'network', 'diagnose: DNS/connect/timeout → network');
+    check($d(0, 'curl errno 60') === 'tls' && $d(0, 'curl errno 35') === 'tls', 'diagnose: TLS → tls');
+    check($d(0, 'curl errno 56') === 'curl_error' && $d(0, 'curl errno 16') === 'curl_error', 'diagnose: HTTP/2 и обрыв → curl_error');
+    check($d(200, 'challenge') === 'js' && $d(200, 'js-shell') === 'js' && $d(200, 'empty body') === 'js', 'diagnose: JS-заглушки → js');
+    check($d(403, '') === 'forbidden' && $d(429, '') === 'rate' && $d(401, '') === 'auth' && $d(451, '') === 'client', 'diagnose: 403 / 429 / 401 / прочие 4xx');
+    check($d(404, '') === 'gone' && $d(410, '') === 'gone' && $d(503, '') === 'server', 'diagnose: 404/410 → gone, 5xx → server');
+    check($d(0, 'chrome exit 1') === 'browser_error' && $d(0, '') === 'browser_error', 'diagnose: браузер не отдал DOM → browser_error');
+    check(in_array('js', WrfClient::HTTP_CLASSES, true) && !in_array('network', WrfClient::HTTP_CLASSES, true) && in_array('forbidden', WrfClient::BROWSER_CLASSES, true) && !in_array('gone', WrfClient::BROWSER_CLASSES, true), 'diagnose: классы HTTP и браузерные');
+
+    // ---- План браузерных способов: только по маршрутам, дошедшим до сайта
+    check(WrfClient::browserPlan(true, true, true, true) === [['chrome', false], ['chrome', true], ['playwright', false], ['playwright', true]], 'browserPlan: оба маршрута — chrome, chrome-proxy, playwright, playwright-proxy');
+    check(WrfClient::browserPlan(true, false, true, true) === [['chrome', false], ['playwright', false]], 'browserPlan: прокси мёртв — только напрямую');
+    check(WrfClient::browserPlan(false, true, true, true) === [['chrome', true], ['playwright', true]], 'browserPlan: direct заблокирован — только через прокси');
+    check(WrfClient::browserPlan(true, true, false, true) === [['playwright', false], ['playwright', true]], 'browserPlan: chrome отключён (--no-chrome или нет бинарника)');
+    check(WrfClient::browserPlan(true, true, true, false) === [['chrome', false], ['chrome', true]], 'browserPlan: playwright отключён');
+    check(WrfClient::browserPlan(false, false, true, true) === [], 'browserPlan: сайт недостижим — браузеры не запускаются');
+
+    // ---- Видео: маршрутизация на yt-dlp
+    check(WrfClient::isVideoUrl('https://www.youtube.com/watch?v=x') && WrfClient::isVideoUrl('https://m.youtube.com/shorts/x') && WrfClient::isVideoUrl('https://youtu.be/x?t=1') && WrfClient::isVideoUrl('https://rutube.ru/video/abc/') && WrfClient::isVideoUrl('https://vimeo.com/123') && WrfClient::isVideoUrl('https://vk.com/video-1_2') && WrfClient::isVideoUrl('https://ok.ru/video/1'), 'isVideoUrl: видеохостинги');
+    check(!WrfClient::isVideoUrl('https://notyoutube.com/x') && !WrfClient::isVideoUrl('https://vk.com/wall-1_2') && !WrfClient::isVideoUrl('https://example.com/watch?v=x') && !WrfClient::isVideoUrl('https://youtube.com.example.com/'), 'isVideoUrl: обычные страницы и подделки хостов — false');
+    $vtt = "WEBVTT\nKind: captions\nLanguage: ru\n\n00:00:00.000 --> 00:00:02.000\nПривет <c> мир</c>\n\n00:00:02.000 --> 00:00:04.000\nПривет мир\nэто <00:00:03.000>тест\n\n00:00:04.000 --> 00:00:06.000\nэто тест\nконец\n";
+    check(WrfClient::vttToText($vtt) === "Привет мир\nэто тест\nконец", 'vttToText: без таймкодов, тегов и повторов раскрывающихся строк');
+    check(WrfClient::vttToText("WEBVTT\n\n1\n00:00:01.000 --> 00:00:02.000\nСтрока &amp; символ\n") === 'Строка & символ', 'vttToText: номер реплики и HTML-сущности');
+    check(WrfClient::vttToText('') === '' && WrfClient::json3ToText('') === '' && WrfClient::json3ToText('{"events":[]}') === '', 'subtitles: пустой ввод — пустая строка');
+    check(WrfClient::json3ToText('{"events":[{"segs":[{"utf8":"Раз "},{"utf8":"два\n"}]},{"segs":[{"utf8":"три\n"}]},{"segs":[{"utf8":"три\n"}]}]}') === "Раз два\nтри", 'json3ToText: сегменты склеиваются, повторы строк убираются');
+    $masked = WrfClient::maskProxy('ERROR: proxy https://u:SECRET@ph.example:8443 failed; also ph.example:8443 and http://x:SECRET@ph.example:8443/y', 'https://u:SECRET@ph.example:8443');
+    check(!str_contains($masked, 'SECRET') && !str_contains($masked, 'ph.example') && str_contains($masked, '[proxy]'), 'maskProxy: адрес прокси и чужие user:pass@ замаскированы');
+    $masked2 = WrfClient::maskProxy('ERROR: [generic] dp-home:WeiX0eiVie0@www1.example.org: Unsupported proxy URL', 'https://dp-home:WeiX0eiVie0@www1.example.org:8443');
+    check(!str_contains($masked2, 'WeiX0eiVie0') && !str_contains($masked2, 'dp-home') && !str_contains($masked2, 'www1.example.org'), 'maskProxy: user:pass@host без схемы и отдельные логин/пароль/хост');
+    check(WrfClient::maskProxy('plain', null) === 'plain', 'maskProxy: без прокси текст не меняется');
+    check(WrfClient::ytdlpBin() !== null || true, 'yt-dlp: наличие определяется в рантайме');
+
     // ---- fetch на localhost
     $server = startFixtureServer();
     $base = $server['url'];

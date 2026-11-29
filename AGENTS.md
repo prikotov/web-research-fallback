@@ -25,8 +25,9 @@
 
 ```
 shared/WrfClient.php — общий клиент: конфиг/прокси, fetch, детекторы отказов
-                       (challenge/js-shell/empty body/сеть/TLS), chrome, запуск ретранслятора,
-                       playwright, wayback, поисковые движки, reader/extract, разбор выдачи
+                       (challenge/js-shell/empty body/сеть/TLS), диагноз попытки и план браузерных
+                       способов, chrome, запуск ретранслятора, playwright, yt-dlp (субтитры → текст),
+                       wayback, поисковые движки, reader/extract, разбор выдачи
 shared/WrfRelay.php  — локальный ретранслятор прокси без авторизации: upstream http/https
                        (Basic) и socks5 (логин/пароль), ветка на соединение (pcntl)
 scripts/fetch.php     — перебор способов доступа к URL; тело в файл, JSON-отчёт
@@ -36,25 +37,37 @@ scripts/playwright-render.cjs — служебный: рендер URL чере�
 references/methods.md — справочник: сайты, движки, браузеры и прокси, коды (с датой проверки)
 tests/                — тесты зеркально исходникам: tests/scripts/ (fetch, search, relay,
                        playwright-render), tests/shared/ (wrfclient), tests/docs/ (skill-md,
-                       md-hygiene); lib.php — помощники, run.php — раннер, fixtures/ —
-                       HTTP-роутер, поддельные upstream-прокси (HTTP/TLS/SOCKS5),
+                       md-hygiene); lib.php — помощники (фейковый chrome и yt-dlp в PATH),
+                       run.php — раннер, fixtures/ — HTTP-роутер (отказы: 403, 401, 404, 5xx,
+                       challenge, пустое тело), поддельные upstream-прокси (HTTP/TLS/SOCKS5),
                        заглушка модуля playwright, фрагменты выдачи поисковиков
 .github/workflows/ci.yml — CI: php -l + php tests/run.php на каждый push/PR
 ```
 
 **Контракт вывода `fetch.php`** (stdout, машиночитаемый, не ломать):
 `url, ok, method, status, bytes, out, final_url, proxy_available, config, hint,
-attempts[{method,status,note}], tools{chrome,relay,playwright}, error`. Пометки note:
+attempts[{method,status,note}], tools{chrome,relay,playwright,ytdlp}, diagnosis, error`. Пометки note:
 `challenge`, `js-shell`, `empty body`, `curl errno N`, `no snapshot`, `engine=<движок>`
 (playwright), `<инструмент> not available`. Код выхода 0/1; при неверном вводе —
 JSON с `ok=false` и текстом в `error`. Способы: direct, direct-browser, direct-variant-N,
 proxy, proxy-variant-N, chrome, chrome-proxy, playwright, playwright-proxy, jina, tavily,
-wayback, wayback-proxy.
+yt-dlp, wayback, wayback-proxy. `diagnosis` — класс отказа сайта (WrfClient::diagnose) при
+`ok=false`: по нему агент решает, что сообщить пользователю.
+
+**Выбор способа** — решающее дерево по диагнозу (README, «Выбор способа по типу отказа»):
+чистые функции `WrfClient::diagnose` и `WrfClient::browserPlan` (тесты в tests/shared);
+ветки — в scripts/fetch.php (тесты в tests/scripts/fetch.php по одной на ветку). Новая ветка =
+новая строка таблицы в README и новый сценарий в тесте. Видеохосты (`WrfClient::isVideoUrl`)
+идут только в yt-dlp.
 
 **Контракт `scripts/relay.php`**: stdin не нужен; env `WRF_RELAY_UPSTREAM` — адрес upstream
 с учётными данными; stdout — одна строка `{"ok":true,"listen":"127.0.0.1:PORT"}`;
 ошибки — в stderr без адреса upstream. Останов — SIGTERM группе процессов
 (`WrfClient::relayStop`).
+
+**Контракт способа yt-dlp** (`WrfClient::ytdlpExtract`): markdown с метаданными и транскриптом;
+прокси — только через конфиг-файл 0600 (`--proxy` в конфиге, без `--` строка станет позиционным
+аргументом), адрес прокси маскируется (`WrfClient::maskProxy`, включая `user:pass@host` без схемы).
 
 **Контракт `scripts/playwright-render.cjs`**: `URL --out FILE [--timeout N] [--engines…]`;
 прокси — env `WRF_PROXY`; stdout — JSON `{ok, engine, bytes, title, status, error, errors}`;

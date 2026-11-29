@@ -371,6 +371,80 @@ final class WrfClient
         return strlen($body) < 5000 && (bool)preg_match('~<div id="(root|app|__next)"~', $body);
     }
 
+    /** Классы отказа, при которых сайт ответил по HTTP (маршрут до него работает). */
+    public const HTTP_CLASSES = ['js', 'forbidden', 'rate', 'auth', 'gone', 'server', 'client', 'other'];
+    /** Классы отказа, при которых следующие способы — смена IP и/или браузер. */
+    public const BROWSER_CLASSES = ['js', 'forbidden', 'rate', 'client', 'curl_error'];
+
+    /**
+     * Диагноз попытки — чем именно сайт отказал. Определяет следующий способ, а не номер в списке.
+     *   network    — маршрут не работает (DNS/connect/timeout): лечит смена маршрута — прокси;
+     *   tls        — сертификату не доверяем: доверие локальное, прокси не лечит; остаётся http-вариант;
+     *   curl_error — соединение есть, curl споткнулся (HTTP/2, обрыв): повтор с браузерными заголовками;
+     *   js         — JS-заглушка (challenge / js-shell / пустое тело): нужен браузер;
+     *   forbidden  — 403 (WAF, гео): смена IP и браузер;   rate — 429: смена IP;
+     *   client     — прочие 4xx (400, 405, 451…): браузер, смена IP;   auth — 401: браузеры не помогают;
+     *   gone       — 404/410, server — 5xx: только архив;   browser_error — браузер не отдал DOM.
+     */
+    public static function diagnose(array $attempt): string
+    {
+        $note = (string)($attempt['note'] ?? '');
+        $status = (int)($attempt['status'] ?? 0);
+        if (preg_match('~^curl errno (\d+)$~', $note, $m)) {
+            if (self::isTlsError($note)) {
+                return 'tls';
+            }
+            return in_array((int)$m[1], [6, 7, 28], true) ? 'network' : 'curl_error';
+        }
+        if (in_array($note, self::JS_NOTES, true)) {
+            return 'js';
+        }
+        if ($status === 403) {
+            return 'forbidden';
+        }
+        if ($status === 429) {
+            return 'rate';
+        }
+        if ($status === 401) {
+            return 'auth';
+        }
+        if (in_array($status, [404, 410], true)) {
+            return 'gone';
+        }
+        if ($status >= 500) {
+            return 'server';
+        }
+        if ($status >= 400) {
+            return 'client';
+        }
+        if ($status === 0) {
+            return 'browser_error';
+        }
+        return 'other';
+    }
+
+    /**
+     * План браузерных способов: для каждого инструмента — напрямую, затем через прокси;
+     * только по маршрутам, которые дошли до сайта. Порядок: chrome → chrome-proxy → playwright → playwright-proxy.
+     * @return list<array{0:string,1:bool}> [инструмент, через прокси]
+     */
+    public static function browserPlan(bool $directOk, bool $proxyOk, bool $chrome, bool $playwright): array
+    {
+        $plan = [];
+        foreach (['chrome', 'playwright'] as $tool) {
+            if (!($tool === 'chrome' ? $chrome : $playwright)) {
+                continue;
+            }
+            if ($directOk) {
+                $plan[] = [$tool, false];
+            }
+            if ($proxyOk) {
+                $plan[] = [$tool, true];
+            }
+        }
+        return $plan;
+    }
+
     /** Пометка попытки по телу и статусу: challenge / js-shell / empty body / note curl. */
     public static function attemptNote(array $r): string
     {
@@ -807,6 +881,253 @@ final class WrfClient
         }
         $body = is_file($out) ? (string)file_get_contents($out) : '';
         return ['body' => $body, 'status' => 200, 'note' => '', 'url' => $url, 'engine' => isset($d['engine']) ? (string)$d['engine'] : null];
+    }
+
+    /* ---------- Видео: yt-dlp ---------- */
+
+    /** Хосты видеохостингов: для них перебор способов не нужен — содержимое даёт yt-dlp. */
+    public const VIDEO_HOSTS = ['youtube.com', 'youtu.be', 'youtube-nocookie.com', 'rutube.ru', 'vimeo.com', 'dailymotion.com', 'vkvideo.ru', 'coub.com', 'twitch.tv'];
+    /** Хосты, где видео определяется путём. */
+    public const VIDEO_HOSTS_BY_PATH = ['vk.com' => '/video', 'ok.ru' => '/video'];
+
+    /** Адрес видеохостинга (ролик, а не страница сайта). */
+    public static function isVideoUrl(string $url): bool
+    {
+        $host = strtolower((string)parse_url($url, PHP_URL_HOST));
+        $path = (string)parse_url($url, PHP_URL_PATH);
+        foreach (self::VIDEO_HOSTS as $h) {
+            if ($host === $h || str_ends_with($host, '.' . $h)) {
+                return true;
+            }
+        }
+        foreach (self::VIDEO_HOSTS_BY_PATH as $h => $prefix) {
+            if (($host === $h || str_ends_with($host, '.' . $h)) && str_starts_with($path, $prefix)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** yt-dlp из PATH или null. */
+    public static function ytdlpBin(): ?string
+    {
+        $out = [];
+        exec('command -v yt-dlp 2>/dev/null', $out, $rc);
+        return $rc === 0 && isset($out[0]) && trim($out[0]) !== '' ? trim($out[0]) : null;
+    }
+
+    /** Стереть учётные данные и адрес прокси из текста (сообщения об ошибках внешних программ). */
+    public static function maskProxy(string $text, ?string $proxy): string
+    {
+        if ($proxy === null) {
+            return $text;
+        }
+        $p = self::proxyParts($proxy);
+        $variants = [$proxy];
+        if ($p !== null) {
+            $variants[] = $p['scheme'] . '://' . $p['host'] . ':' . $p['port'];
+            $variants[] = $p['host'] . ':' . $p['port'];
+            $variants[] = $p['host'];
+            if ($p['has_creds']) {
+                $variants[] = $p['user'] . ':' . $p['pass'] . '@' . $p['host'];
+                if (strlen($p['pass']) >= 3) {
+                    $variants[] = $p['pass'];
+                }
+                if (strlen($p['user']) >= 3) {
+                    $variants[] = $p['user'];
+                }
+            }
+        }
+        foreach (array_filter($variants, static fn (string $v): bool => $v !== '') as $v) {
+            $text = str_replace($v, '[proxy]', $text);
+        }
+        // и любой другой «user:pass@host» (со схемой или без) — на случай, если программа напечатает адрес в ином виде
+        return (string)preg_replace('~(?:[a-z][a-z0-9+.-]*://)?[^\s/:@]+:[^\s/@]+@[^\s/:@]+~i', '[proxy]', $text);
+    }
+
+    /** WebVTT-субтитры → текст: без таймкодов, тегов и повторов «раскрывающихся» строк автоматических субтитров. */
+    public static function vttToText(string $vtt): string
+    {
+        $out = [];
+        $prev = [];
+        $cue = [];
+        $inCue = false;
+        $flush = static function () use (&$out, &$prev, &$cue): void {
+            foreach ($cue as $line) {
+                if (!in_array($line, $prev, true)) {
+                    $out[] = $line;
+                }
+            }
+            if ($cue !== []) {
+                $prev = $cue;
+            }
+            $cue = [];
+        };
+        foreach (preg_split('~\r?\n~', $vtt) ?: [] as $raw) {
+            $line = trim($raw);
+            if ($line === '') {
+                if ($inCue) {
+                    $inCue = false;
+                    $flush();
+                }
+                continue;
+            }
+            if (!$inCue) {
+                if (preg_match('~^\d{2}:\d{2}:\d{2}\.\d{3}\s*-->\s*\d{2}:\d{2}:\d{2}\.\d{3}~', $line)) {
+                    $inCue = true;
+                }
+                continue;
+            }
+            $text = trim((string)preg_replace('~\s+~', ' ', html_entity_decode((string)preg_replace('~<[^>]*>~', '', $raw), ENT_QUOTES | ENT_HTML5, 'UTF-8')));
+            if ($text !== '') {
+                $cue[] = $text;
+            }
+        }
+        if ($inCue) {
+            $flush();
+        }
+        return implode("\n", $out);
+    }
+
+    /** json3-субтитры (YouTube) → текст: сегменты событий склеиваются, «\n» разделяет строки. */
+    public static function json3ToText(string $json): string
+    {
+        $d = json_decode($json, true);
+        $text = '';
+        foreach ((is_array($d) ? ($d['events'] ?? []) : []) as $ev) {
+            foreach (($ev['segs'] ?? []) as $seg) {
+                $text .= (string)($seg['utf8'] ?? '');
+            }
+        }
+        $lines = [];
+        foreach (preg_split('~\n~', $text) ?: [] as $line) {
+            $line = trim((string)preg_replace('~\s+~', ' ', html_entity_decode($line, ENT_QUOTES | ENT_HTML5, 'UTF-8')));
+            if ($line !== '' && ($lines === [] || end($lines) !== $line)) {
+                $lines[] = $line;
+            }
+        }
+        return implode("\n", $lines);
+    }
+
+    /**
+     * Содержимое видеоролика через yt-dlp: метаданные и субтитры (ru, en, затем любые) → markdown.
+     * Прокси — через конфиг-файл с правами 0600 во временном каталоге, не через аргументы.
+     * @param string $workDir каталог для конфига и субтитров (удаляет вызывающая сторона)
+     * @return array{body:string,status:int,note:string,url:string,engine:?string}
+     */
+    public static function ytdlpExtract(string $url, ?string $proxy, int $timeout, string $workDir): array
+    {
+        $bin = self::ytdlpBin();
+        if ($bin === null) {
+            return ['body' => '', 'status' => 0, 'note' => 'yt-dlp not available', 'url' => $url, 'engine' => null];
+        }
+        if (!is_dir($workDir) && !@mkdir($workDir, 0700, true) && !is_dir($workDir)) {
+            return ['body' => '', 'status' => 0, 'note' => 'yt-dlp: work dir not created', 'url' => $url, 'engine' => null];
+        }
+        $conf = $workDir . '/yt-dlp.conf';
+        $cfg = "--no-playlist\n";
+        if ($proxy !== null) {
+            // в конфиге yt-dlp имя опции — с «--»: без него «proxy <url>» станет позиционным аргументом (адресом видео)
+            $cfg .= '--proxy ' . str_replace(["\r", "\n"], '', $proxy) . "\n";
+        }
+        if (@file_put_contents($conf, $cfg) === false) {
+            return ['body' => '', 'status' => 0, 'note' => 'yt-dlp: config not written', 'url' => $url, 'engine' => null];
+        }
+        chmod($conf, 0600);
+        $socket = max(5, min($timeout, 20));
+        $cmd = escapeshellarg($bin)
+            . ' --config-location ' . escapeshellarg($conf)
+            . ' --skip-download --write-subs --write-auto-subs --sub-langs "ru,en" --sub-format "vtt/json3/best"'
+            . ' --socket-timeout ' . $socket . ' --no-progress --no-warnings --ignore-config'
+            . ' --print-json --paths ' . escapeshellarg($workDir) . ' -o "%(id)s.%(ext)s" ' . escapeshellarg($url) . ' 2>&1';
+        $lines = [];
+        $rc = 0;
+        $proc = proc_open($cmd, [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes);
+        if (!is_resource($proc)) {
+            @unlink($conf);
+            return ['body' => '', 'status' => 0, 'note' => 'yt-dlp: process not started', 'url' => $url, 'engine' => null];
+        }
+        fclose($pipes[0]);
+        stream_set_blocking($pipes[1], false);
+        stream_set_blocking($pipes[2], false);
+        $deadline = microtime(true) + $timeout * 3;
+        $buffer = '';
+        while (true) {
+            $buffer .= (string)stream_get_contents($pipes[1]) . (string)stream_get_contents($pipes[2]);
+            $st = proc_get_status($proc);
+            if (!$st['running']) {
+                $rc = (int)$st['exitcode'];
+                $buffer .= (string)stream_get_contents($pipes[1]) . (string)stream_get_contents($pipes[2]);
+                break;
+            }
+            if (microtime(true) > $deadline) {
+                proc_terminate($proc, SIGKILL);
+                $rc = 137;
+                break;
+            }
+            usleep(100000);
+        }
+        fclose($pipes[1]);
+        fclose($pipes[2]);
+        proc_close($proc);
+        @unlink($conf);
+        $lines = preg_split('~\r?\n~', rtrim($buffer)) ?: [];
+        $meta = null;
+        foreach (array_reverse($lines) as $l) {
+            $d = json_decode((string)$l, true);
+            if (is_array($d) && isset($d['id'])) {
+                $meta = $d;
+                break;
+            }
+        }
+        if ($meta === null) {
+            $err = '';
+            foreach (array_reverse($lines) as $l) {
+                $l = trim((string)$l);
+                if ($l !== '' && !str_starts_with($l, '{')) {
+                    $err = $l;
+                    break;
+                }
+            }
+            $err = mb_substr(self::maskProxy(preg_replace('~\x1b\[[0-9;]*m~', '', $err), $proxy), 0, 200);
+            return ['body' => '', 'status' => 0, 'note' => 'yt-dlp: ' . ($err !== '' ? $err : 'exit ' . $rc), 'url' => $url, 'engine' => null];
+        }
+        // субтитры: ru, затем en, затем любые; vtt или json3
+        $files = array_merge(glob($workDir . '/*.vtt') ?: [], glob($workDir . '/*.json3') ?: []);
+        $pick = null;
+        foreach (['ru', 'en'] as $lang) {
+            foreach ($files as $f) {
+                if (preg_match('~\.' . $lang . '\.(vtt|json3)$~', $f)) {
+                    $pick = $f;
+                    break 2;
+                }
+            }
+        }
+        $pick ??= $files[0] ?? null;
+        $transcript = '';
+        $lang = null;
+        if ($pick !== null) {
+            $raw = (string)file_get_contents($pick);
+            $transcript = str_ends_with($pick, '.json3') ? self::json3ToText($raw) : self::vttToText($raw);
+            $lang = preg_match('~\.([a-z\-]+)\.(vtt|json3)$~', basename($pick), $m) ? $m[1] : null;
+        }
+        $title = (string)($meta['title'] ?? '');
+        $date = (string)($meta['upload_date'] ?? '');
+        if ($date !== '' && strlen($date) === 8) {
+            $date = substr($date, 0, 4) . '-' . substr($date, 4, 2) . '-' . substr($date, 6, 2);
+        }
+        $dur = (int)($meta['duration'] ?? 0);
+        $duration = $dur > 0 ? sprintf('%d:%02d:%02d', intdiv($dur, 3600), intdiv($dur % 3600, 60), $dur % 60) : '';
+        $md = "# {$title}\n\n"
+            . '- Автор: ' . (string)($meta['uploader'] ?? ($meta['channel'] ?? '')) . "\n"
+            . '- Дата публикации: ' . $date . "\n"
+            . ($duration !== '' ? '- Длительность: ' . $duration . "\n" : '')
+            . '- Адрес: ' . (string)($meta['webpage_url'] ?? $url) . "\n"
+            . '- Источник текста: ' . ($transcript !== '' ? 'субтитры yt-dlp (' . $lang . ')' : 'только метаданные — субтитров нет') . "\n\n"
+            . "## Описание\n\n" . trim((string)($meta['description'] ?? '')) . "\n\n"
+            . ($transcript !== '' ? "## Транскрипт ({$lang})\n\n{$transcript}\n" : '');
+        $note = $transcript !== '' ? 'subtitles=' . $lang : 'no subtitles';
+        return ['body' => $md, 'status' => 200, 'note' => $note, 'url' => (string)($meta['webpage_url'] ?? $url), 'engine' => 'yt-dlp'];
     }
 
     /* ---------- CLI ---------- */

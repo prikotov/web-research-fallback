@@ -14,7 +14,6 @@
 | archive.ph / archive.today | 000 и direct, и proxy из РФ | недоступен; в перебор не добавлен |
 | sberbank.ru, gosuslugi.ru, digital.gov.ru | TLS errno 60 без российских CA в trust store | системная установка сертификатов НУЦ Минцифры (gosuslugi.ru/crt); прокси не лечит |
 | web.archive.org (снапшоты) | 429 при частых запросах | прокси; снапшоты бывают в cp1251 — декодировать по charset |
-| youtube.com | direct: таймаут (errno 28) | curl через прокси (25.11); chrome через ретранслятор — DOM 1,3 МБ за 6,5 с (28.11) |
 | medium.com | direct: таймаут (errno 28) | curl через прокси, 84 КБ за 16 с (28.11) |
 | bloomberg.com | 200, крупный DOM (7,3 МБ) | direct (28.11) |
 | reuters.com | curl: 401 на все способы; headless-браузеры — заглушка 1,5 КБ (`cmsg`) | способ не найден (28.11) |
@@ -100,8 +99,10 @@ Chrome-способ включается автоматически при по�
 - Обходы:
   - Локальный ретранслятор без авторизации (Chrome → 127.0.0.1 → ретранслятор добавляет
     Proxy-Authorization → https-прокси). Проверено 2026-11-28 на реальном прокси
-    (https + Basic): Chrome с `--proxy-server=http://127.0.0.1:<port>` получил YouTube
-    (DOM 1,3 МБ за 7,5 с; без прокси — таймаут 20 с) и example.com по http и https.
+    (https + Basic): Chrome с `--proxy-server=http://127.0.0.1:<port>` получил DOM 1,3 МБ
+    за 7,5 с от сайта, недоступного из РФ напрямую (без прокси — таймаут 20 с); example.com
+    по http и https. Мишень — видеохостинг, только как заблокированный из РФ адрес: видео
+    в навыке обрабатывает yt-dlp, не браузеры.
   - Ответ на 407 через протокол управления браузером (CDP: `page.authenticate` в Puppeteer,
     `proxy.username/password` в Playwright) — вне `--dump-dom`. В навыке реализовано
     способами playwright / playwright-proxy (28.11: tass.ru через системный Chrome).
@@ -119,7 +120,7 @@ Firefox — через Marionette (DOM читается скриптом, `--scr
 
 | Движок | env-прокси | Пароль из env | Напрямую с авторизованным прокси | Замечания |
 |---|---|---|---|---|
-| Google Chrome 157 | да; схема `https` отбрасывается | нет | нет | обходы: ретранслятор (выше); Playwright 1.60 — через CDP: example.com за 1,5–1,8 с, YouTube не открылся за 60 с (не разбирался) |
+| Google Chrome 157 | да; схема `https` отбрасывается | нет | нет | обходы: ретранслятор (выше); Playwright 1.60 — через CDP: example.com за 1,5–1,8 с |
 | Firefox 159 | да: системные настройки читают env (прокси на закрытый порт — мгновенная ошибка навигации) | нет: запрос к прокси пришёл без авторизации, страница не загрузилась | нет | prefs только `http`/`ssl`/`socks` — TLS к прокси (`https`-прокси) не настраивается; chrome-контекст Marionette без XPCOM (`Services`, `Components.classes` недоступны) — авто логин менеджера паролей так не засеять; временное MV2-расширение с `webRequest.onAuthRequired` ставится (`Addon:Install`), но авторизацию не подставило (с паузой 2,5 с); MV3 не проверялся |
 | WebKit | — | — | — | сборки под установленные Playwright 1.60 и 1.65.1 нет (лежит webkit-2092 чужой версии), не проверялся |
 | Yandex Browser 26.10 (Chromium) | — | — | нет: 70 запросов без авторизации, `ERR_TUNNEL_CONNECTION_FAILED` | headless без своих настроек не отдал DOM даже напрямую (контроль висел 40 с) |
@@ -165,3 +166,9 @@ Playwright (способы playwright / playwright-proxy; в окружении 
   без TLS) — не про сертификаты Минцифры (2026-11-28).
 - Конфиг не найден — `config: null`, `proxy_available: false`: прокси и ключи
   недоступны, перебор идёт без них. Где искать конфиг — в README.
+- Видеохостинги (youtube.com, rutube.ru, vimeo.com, …) не перебираются способами:
+  сразу yt-dlp — метаданные и субтитры → markdown. Субтитры YouTube (28.11): без
+  browser-impersonation часть роликов отдаёт `HTTP Error 429` на timedtext (на одном из двух
+  проверенных; метаданные есть всегда) — надёжнее с `curl_cffi` для Python, которым запускается
+  yt-dlp; для полных форматов нужен JS-рутайм (`deno`, или `--js-runtimes node`). Сам видеофайл —
+  не предмет навыка.

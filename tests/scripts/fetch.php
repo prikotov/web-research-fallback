@@ -1,9 +1,9 @@
 <?php
 /**
  * Тесты fetch: тестируемый файл scripts/fetch.php — вызов скрипта как его зовёт агент.
- * Fixture — локальный HTTP-сервер (tests/fixtures/router.php), фейковый chrome в PATH,
- * поддельный upstream-прокси с Basic-auth (для chrome-proxy) и заглушка модуля playwright.
- * Проверяются код выхода, JSON-контракт stdout, перебор способов, отсутствие секрета в выводе.
+ * Fixture — локальный HTTP-сервер (tests/fixtures/router.php), фейковый chrome и yt-dlp в PATH,
+ * поддельный upstream-прокси с Basic-auth (для chrome-proxy / playwright-proxy) и заглушка модуля playwright.
+ * Проверяются код выхода, JSON-контракт stdout, выбор способа по типу отказа, отсутствие секрета в выводе.
  * Запуск: php tests/scripts/fetch.php (или через tests/run.php). Код выхода 0/1.
  */
 declare(strict_types=1);
@@ -28,135 +28,139 @@ $run = function (array $args, array $env = []) use ($script, $tmp, $path0): arra
     return $r + ['report' => is_array($d) ? $d : []];
 };
 $keys = static fn (array $report): string => implode(',', array_keys($report));
-$notes = static fn (array $report): string => implode(';', array_map(static fn ($a) => $a['method'] . '=' . $a['note'], $report['attempts'] ?? []));
-$CONTRACT = 'url,ok,method,status,bytes,out,final_url,proxy_available,config,hint,attempts,tools,error';
+$methods = static fn (array $report): array => array_column($report['attempts'] ?? [], 'method');
+$notes = static fn (array $report): string => implode(';', array_map(static fn ($a) => $a['method'] . '=' . $a['status'] . '=' . $a['note'], $report['attempts'] ?? []));
+$leak = static fn (array $r): bool => str_contains($r['stdout'], 'SECRET') || str_contains($r['stderr'], 'SECRET');
+$CONTRACT = 'url,ok,method,status,bytes,out,final_url,proxy_available,config,hint,attempts,tools,diagnosis,error';
+$dom = '<html><body><h1>Rendered by chrome</h1></body></html>';
+$nobin = null;
 
 try {
     check(lintOk($script), 'php -l scripts/fetch.php');
     $server = startFixtureServer();
     $base = $server['url'];
+    $hp = substr($base, strlen('http://'));
+    $nobin = pathOnly($tmp . '/nobin');
+    $nodePath = pathWithNodeOnly($tmp);
+    $ytdlpBin = fakeYtdlpDir($tmp);
+    $stubLog = $tmp . '/stub.log';
 
     // ---- Неверный ввод: код 1, в stdout JSON-контракт, usage в stderr
     $r = $run([]);
-    check($r['rc'] === 1, 'usage: без URL — код 1');
-    check(($r['report']['ok'] ?? true) === false && ($r['report']['url'] ?? null) === null && str_contains((string)($r['report']['error'] ?? ''), 'usage'), 'usage: JSON с ok=false и error=usage');
+    check($r['rc'] === 1 && ($r['report']['ok'] ?? true) === false && str_contains((string)($r['report']['error'] ?? ''), 'usage'), 'usage: без URL — код 1, JSON с error=usage');
     check($keys($r['report']) === $CONTRACT, 'usage: ключи JSON-контракта');
-    check(str_contains($r['stderr'], 'usage:'), 'usage: текст в stderr');
-    $r = $run([$base . '/ok', '--timeout', '0']);
-    check($r['rc'] === 1 && str_contains((string)($r['report']['error'] ?? ''), '--timeout'), 'timeout 0 — код 1, error');
-    $r = $run([$base . '/ok', '--timeout', 'abc']);
-    check($r['rc'] === 1 && str_contains((string)($r['report']['error'] ?? ''), '--timeout'), 'timeout abc — код 1, error');
-    $r = $run([$base . '/ok', '--timeout']);
-    check($r['rc'] === 1 && str_contains((string)($r['report']['error'] ?? ''), '--timeout'), 'timeout без значения — код 1, error');
+    check(array_keys($r['report']['tools'] ?? []) === ['chrome', 'relay', 'playwright', 'ytdlp'], 'tools: chrome, relay, playwright, ytdlp');
+    check(str_contains($r['stderr'], 'usage:') && str_contains($r['stderr'], '--no-ytdlp'), 'usage: текст с флагами в stderr');
+    foreach ([['--timeout', '0'], ['--timeout', 'abc'], ['--timeout'], ['--timeout', '-1']] as $bad) {
+        $r = $run(array_merge([$base . '/ok'], $bad));
+        check($r['rc'] === 1 && str_contains((string)($r['report']['error'] ?? ''), '--timeout'), 'timeout ' . implode(' ', $bad) . ' — код 1, error');
+    }
 
-    // ---- Открытая страница: direct, тело в файл
+    // ---- Открытая страница: одна попытка direct, тело в файл
     $out = $tmp . '/article.html';
-    $r = $run([$base . '/ok', '--out', $out, '--no-wayback', '--no-chrome']);
-    check($r['rc'] === 0 && ($r['report']['ok'] ?? false) === true, 'ok: код 0, ok=true');
-    check($keys($r['report']) === $CONTRACT, 'ok: ключи JSON-контракта');
+    $r = $run([$base . '/ok', '--out', $out, '--no-wayback', '--no-chrome'], ['PATH' => $nobin]);
+    check($r['rc'] === 0 && ($r['report']['ok'] ?? false) === true && $keys($r['report']) === $CONTRACT, 'ok: код 0, ok=true, контракт');
     check(($r['report']['method'] ?? '') === 'direct' && ($r['report']['status'] ?? 0) === 200 && ($r['report']['bytes'] ?? 0) > 100, 'ok: method=direct, status=200, bytes');
     check(($r['report']['out'] ?? '') === $out && str_contains((string)file_get_contents($out), 'Текст статьи'), 'ok: тело в файле --out');
-    check(($r['report']['final_url'] ?? '') === $base . '/ok' && ($r['report']['proxy_available'] ?? true) === false && ($r['report']['hint'] ?? null) === null && ($r['report']['error'] ?? null) === null, 'ok: final_url, proxy_available=false, hint=null, error=null');
-    check(count($r['report']['attempts'] ?? []) === 1 && $notes($r['report']) === 'direct=', 'ok: одна попытка direct с пустой пометкой');
-    check($r['stderr'] === '', 'ok: stderr пуст');
+    check(($r['report']['final_url'] ?? '') === $base . '/ok' && ($r['report']['proxy_available'] ?? true) === false && ($r['report']['hint'] ?? null) === null && ($r['report']['diagnosis'] ?? null) === null && $r['stderr'] === '', 'ok: final_url, proxy_available=false, hint=null, diagnosis=null, stderr пуст');
+    check($methods($r['report']) === ['direct'], 'ok: одна попытка direct');
 
     // ---- Редирект: final_url — итоговый адрес
-    $r = $run([$base . '/redirect', '--out', $tmp . '/r.html', '--no-wayback', '--no-chrome']);
+    $r = $run([$base . '/redirect', '--out', $tmp . '/r.html', '--no-wayback', '--no-chrome'], ['PATH' => $nobin]);
     check($r['rc'] === 0 && ($r['report']['final_url'] ?? '') === $base . '/ok', 'redirect: final_url после редиректа');
 
-    // ---- HTTP-отказ → браузерный UA (перебор способов)
-    $r = $run([$base . '/forbid', '--out', $tmp . '/f.html', '--no-wayback', '--no-chrome']);
-    check($r['rc'] === 0 && ($r['report']['method'] ?? '') === 'direct-browser' && str_contains((string)file_get_contents($tmp . '/f.html'), 'Статья для браузера'), 'forbid: 403 → direct-browser отдал страницу');
-    check($notes($r['report']) === 'direct=;direct-browser=' && ($r['report']['attempts'][0]['status'] ?? 0) === 403, 'forbid: попытки direct 403, direct-browser 200');
+    // ---- 403 по UA: достаточно браузерных заголовков — браузеры и прокси не нужны
+    $r = $run([$base . '/forbid', '--out', $tmp . '/f.html', '--no-wayback'], ['PATH' => pathWith(fakeChromeDir($tmp, $dom))]);
+    check($r['rc'] === 0 && ($r['report']['method'] ?? '') === 'direct-browser' && $methods($r['report']) === ['direct', 'direct-browser'], 'forbid: 403 → direct-browser отдал страницу, дальше ничего не запускалось');
 
-    // ---- JS-challenge без chrome и архива: все способы мимо, код 1; секрет прокси не выводится;
-    //      TLS-ошибка на варианте схемы не даёт ложный hint
-    $r = $run([$base . '/challenge', '--no-wayback', '--no-chrome', '--proxy', 'http://user:SECRET@127.0.0.1:1'], ['PATH' => pathOnly($tmp . '/nobin')]);
-    check($r['rc'] === 1 && ($r['report']['ok'] ?? true) === false && ($r['report']['method'] ?? null) === null && ($r['report']['out'] ?? null) === null, 'challenge: код 1, ok=false, method=null, out=null');
-    check(($r['report']['proxy_available'] ?? false) === true, 'challenge: proxy_available=true при --proxy');
-    check(str_contains($notes($r['report']), 'direct=challenge') && str_contains($notes($r['report']), 'direct-browser=challenge') && str_contains($notes($r['report']), 'direct-variant-1=curl errno 35') && str_contains($notes($r['report']), 'proxy=curl errno 7'), 'challenge: перебор direct → direct-browser → вариант схемы → прокси');
-    check(str_contains($notes($r['report']), 'jina=curl errno 7'), 'challenge: jina через прокси после JS-пометки');
-    check(!str_contains($r['stdout'], 'SECRET') && !str_contains($r['stderr'], 'SECRET'), 'challenge: учётные данные прокси не попадают в stdout/stderr');
-    check(($r['report']['hint'] ?? null) === null, 'challenge: TLS-ошибка на варианте схемы не даёт hint');
-
-    // ---- JS-challenge: headless Chrome отдаёт DOM (фейковый бинарник в PATH)
-    $dom = '<html><body><h1>Rendered by chrome</h1></body></html>';
-    $outC = $tmp . '/chrome.html';
-    $r = $run([$base . '/challenge', '--out', $outC, '--no-wayback'], ['PATH' => pathWith(fakeChromeDir($tmp, $dom))]);
-    check($r['rc'] === 0 && ($r['report']['method'] ?? '') === 'chrome' && file_get_contents($outC) === $dom, 'challenge: method=chrome, тело — DOM из chrome');
-    $methods = array_column($r['report']['attempts'] ?? [], 'method');
-    check(in_array('chrome', $methods, true) && !in_array('jina', $methods, true) && !in_array('wayback', $methods, true), 'challenge: chrome до jina, без wayback после успеха');
-
-    // ---- Chrome не помог: попытка зафиксирована, код 1
-    $r = $run([$base . '/challenge', '--no-wayback'], ['PATH' => pathWith(fakeChromeDir($tmp, ''))]);
-    check($r['rc'] === 1 && str_contains($notes($r['report']), 'chrome=chrome exit 1'), 'challenge: chrome exit 1 в attempts, код 1');
-
-    // ---- JS-оболочка и пустое тело — отказ с пометкой
-    $r = $run([$base . '/shell', '--no-wayback', '--no-chrome'], ['PATH' => pathOnly($tmp . '/nobin')]);
-    check($r['rc'] === 1 && str_starts_with($notes($r['report']), 'direct=js-shell'), 'shell: пометка js-shell');
-    $r = $run([$base . '/empty', '--no-wayback', '--no-chrome'], ['PATH' => pathOnly($tmp . '/nobin')]);
-    check($r['rc'] === 1 && str_starts_with($notes($r['report']), 'direct=empty body'), 'empty: пометка empty body');
-
-    // ---- 404 — не успех и не перебор до конца: попытки с HTTP-отказами, код 1
-    $r = $run([$base . '/nope', '--no-wayback', '--no-chrome'], ['PATH' => pathOnly($tmp . '/nobin')]);
-    check($r['rc'] === 1 && ($r['report']['ok'] ?? true) === false && str_starts_with($notes($r['report']), 'direct=;direct-browser=;direct-variant-1=curl errno 35'), '404: варианты перебраны, код 1');
-    check(($r['report']['hint'] ?? null) === null, '404: hint нет');
-
-    // ---- Чистый 403 на всех curl-способах → браузер (новый триггер, кроме JS-заглушек)
+    // ---- 403 всем curl: заголовки не помогли, прокси нет → браузер; вариантов схемы больше нет
     $r = $run([$base . '/forbid403', '--out', $tmp . '/403.html', '--no-wayback', '--no-playwright'], ['PATH' => pathWith(fakeChromeDir($tmp, $dom))]);
-    check($r['rc'] === 0 && ($r['report']['method'] ?? '') === 'chrome' && str_starts_with($notes($r['report']), 'direct=;direct-browser=;direct-variant-1=curl errno 35;chrome='), '403: отказ по HTTP → chrome, успех');
+    check($r['rc'] === 0 && ($r['report']['method'] ?? '') === 'chrome' && $methods($r['report']) === ['direct', 'direct-browser', 'chrome'], '403: заголовки → браузер; без вариантов схемы');
 
-    // ---- chrome-proxy: chrome напрямую не прошёл, через ретранслятор к прокси с паролем — прошёл
-    $upHostPort = substr($server['url'], strlen('http://'));
+    // ---- TLS: сертификату не доверяем → http-вариант того же адреса; hint объясняет
+    $r = $run(['https://' . $hp . '/ok', '--out', $tmp . '/tls.html', '--no-wayback'], ['PATH' => $nobin]);
+    check($r['rc'] === 0 && ($r['report']['method'] ?? '') === 'direct-variant-1' && str_contains((string)file_get_contents($tmp . '/tls.html'), 'Текст статьи'), 'tls: direct errno 60/35 → http-вариант отдал страницу');
+    check($methods($r['report']) === ['direct', 'direct-variant-1'] && str_contains((string)($r['report']['hint'] ?? ''), 'gosuslugi.ru/crt'), 'tls: две попытки, hint про сертификаты');
+
+    // ---- Сеть: маршрут заблокирован → прокси → открытый http-вариант → архив; браузеров нет
+    $r = $run(['http://127.0.0.1:9/x', '--no-wayback', '--proxy', 'http://user:SECRET@127.0.0.1:1'], ['PATH' => $nobin]);
+    check($r['rc'] === 1 && $methods($r['report']) === ['direct', 'proxy', 'direct-variant-1'] && ($r['report']['diagnosis'] ?? '') === 'network' && !$leak($r), 'network: direct → proxy → http-вариант; diagnosis=network; без браузеров');
+
+    // ---- 404 / 401 / 5xx: помогает только архив — браузеры и reader не запускаются
+    foreach ([['/nope', 'gone', 404], ['/auth401', 'auth', 401], ['/boom', 'server', 500]] as [$path, $diagName, $code]) {
+        $r = $run([$base . $path, '--no-wayback'], ['PATH' => pathWith(fakeChromeDir($tmp, $dom))]);
+        check($r['rc'] === 1 && $methods($r['report']) === ['direct'] && ($r['report']['attempts'][0]['status'] ?? 0) === $code && ($r['report']['diagnosis'] ?? '') === $diagName, "$code ($diagName): одна попытка direct, дальше только архив");
+    }
+
+    // ---- JS-заглушка: curl-варианты бесполезны — сразу браузеры; инструменты отключены → reader → архив
+    $r = $run([$base . '/challenge', '--no-wayback', '--no-chrome', '--no-playwright', '--proxy', 'http://user:SECRET@127.0.0.1:1'], ['PATH' => $nobin]);
+    check($r['rc'] === 1 && $methods($r['report']) === ['direct', 'proxy', 'jina'] && ($r['report']['diagnosis'] ?? '') === 'js' && !$leak($r), 'challenge: direct → proxy (другой IP мог отдать сразу) → jina; без direct-browser и вариантов схемы');
+    $r = $run([$base . '/challenge', '--no-wayback', '--no-chrome'], ['PATH' => $nobin]);
+    check($r['rc'] === 1 && $methods($r['report']) === ['direct', 'playwright'] && str_ends_with($notes($r['report']), 'playwright==playwright not available (node or module missing)'), 'challenge: playwright недоступен — пометка, чтобы было видно, почему не пробовали');
+
+    // ---- Пустое тело при 200: неоднозначно — одна retry с браузерными заголовками, затем браузеры
+    $r = $run([$base . '/empty', '--no-wayback', '--no-chrome', '--no-playwright'], ['PATH' => $nobin]);
+    check($r['rc'] === 1 && $methods($r['report']) === ['direct', 'direct-browser'] && ($r['report']['diagnosis'] ?? '') === 'js', 'empty: direct → direct-browser → (инструменты отключены)');
+
+    // ---- chrome-proxy: Chrome напрямую не прошёл, через ретранслятор к рабочему прокси — прошёл
     $upstream = startFixtureProcess(escapeshellarg(PHP_BINARY) . ' ' . escapeshellarg($root . '/tests/fixtures/upstream-proxy.php') . ' --auth user:SECRET --log ' . escapeshellarg($tmp . '/upstream.log'));
-    $r = $run([$base . '/challenge', '--out', $tmp . '/cp.html', '--no-wayback', '--no-playwright', '--proxy', 'http://user:SECRET@' . ($upstream['info']['listen'] ?? '127.0.0.1:9')], ['PATH' => pathWith(fakeChromeDir($tmp, $dom, true))]);
-    $m = array_column($r['report']['attempts'] ?? [], 'method');
-    check($r['rc'] === 0 && ($r['report']['method'] ?? '') === 'chrome-proxy' && file_get_contents($tmp . '/cp.html') === $dom, 'chrome-proxy: тело получено через ретранслятор');
-    check(in_array('chrome', $m, true) && in_array('chrome-proxy', $m, true) && array_search('chrome-proxy', $m, true) === array_search('chrome', $m, true) + 1, 'chrome-proxy: идёт сразу после chrome');
-    check(($r['report']['tools']['relay'] ?? false) === true && ($r['report']['proxy_available'] ?? false) === true, 'chrome-proxy: tools.relay=true, proxy_available=true');
-    check(!str_contains($r['stdout'], 'SECRET') && !str_contains($r['stderr'], 'SECRET'), 'chrome-proxy: пароль прокси не попадает в stdout/stderr');
-    check(is_file($tmp . '/upstream.log') && str_contains((string)file_get_contents($tmp . '/upstream.log'), ' auth=ok'), 'chrome-proxy: curl-попытки дошли до upstream с авторизацией');
+    $upAddr = (string)($upstream['info']['listen'] ?? '127.0.0.1:9');
+    $r = $run([$base . '/challenge', '--out', $tmp . '/cp.html', '--no-wayback', '--no-playwright', '--proxy', 'http://user:SECRET@' . $upAddr], ['PATH' => pathWith(fakeChromeDir($tmp, $dom, true))]);
+    check($r['rc'] === 0 && ($r['report']['method'] ?? '') === 'chrome-proxy' && file_get_contents($tmp . '/cp.html') === $dom, 'chrome-proxy: тело получено через ретранслятор к рабочему прокси');
+    check($methods($r['report']) === ['direct', 'proxy', 'chrome', 'chrome-proxy'], 'chrome-proxy: порядок direct → proxy → chrome → chrome-proxy');
+    check(($r['report']['tools']['relay'] ?? false) === true && ($r['report']['proxy_available'] ?? false) === true && !$leak($r), 'chrome-proxy: tools.relay=true; пароль не попадает в stdout/stderr');
+    check(is_file($tmp . '/upstream.log') && substr_count((string)file_get_contents($tmp . '/upstream.log'), ' auth=ok') >= 1, 'chrome-proxy: curl через прокси дошёл до upstream с авторизацией');
     stopFixtureProcess($upstream);
     $upstream = null;
-    $left = array_diff_key(relayProcesses(), $baseline);
-    check($left === [], 'chrome-proxy: ретранслятор остановлен, процессов не осталось' . ($left ? ' — остались: ' . json_encode($left) : ''));
+    check(relayProcesses() === $baseline, 'chrome-proxy: ретранслятор остановлен' . ($x = array_diff_key(relayProcesses(), $baseline) ? ' — остались: ' . json_encode($x) : ''));
 
-    // ---- chrome-proxy без chrome в PATH — не запускается
-    $r = $run([$base . '/challenge', '--no-wayback', '--no-playwright', '--proxy', 'http://user:SECRET@127.0.0.1:1'], ['PATH' => pathOnly($tmp . '/nobin')]);
-    $n = $notes($r['report']);
-    check($r['rc'] === 1 && str_contains($n, 'chrome=no chrome binary') && !str_contains($n, 'chrome-proxy'), 'chrome-proxy: без chrome не запускается');
+    // ---- Мёртвый прокси: браузеры через него не запускаются
+    $r = $run([$base . '/challenge', '--no-wayback', '--no-playwright', '--proxy', 'http://user:SECRET@127.0.0.1:1'], ['PATH' => pathWith(fakeChromeDir($tmp, $dom, true))]);
+    check($r['rc'] === 1 && $methods($r['report']) === ['direct', 'proxy', 'chrome', 'jina'] && ($r['report']['proxy_available'] ?? false) === true && !$leak($r), 'dead proxy: proxy errno 7 → chrome напрямую, chrome-proxy не запускался, jina через мёртвый прокси тоже мимо');
 
-    // ---- playwright: заглушка модуля, системный chrome (channel); прямой запуск, затем через прокси
-    $nodePath = pathWithNodeOnly($tmp);
-    $pwEnv = array_merge(isolatedEnv($tmp), ['WEB_RESEARCH_FALLBACK_PLAYWRIGHT_MODULES' => $stub, 'WRF_STUB_MODE' => 'ok', 'PATH' => $nodePath ?: pathOnly($tmp . '/nobin')]);
-    if ($nodePath === null) {
-        check(true, 'SKIP: node нет в PATH — способ playwright в fetch.php не проверялся');
-    }
+    // ---- playwright: заглушка модуля; напрямую, затем через рабочий прокси
     if ($nodePath !== null) {
+        $pwEnv = array_merge(isolatedEnv($tmp), ['WEB_RESEARCH_FALLBACK_PLAYWRIGHT_MODULES' => $stub, 'WRF_STUB_MODE' => 'ok', 'PATH' => pathWithNodeOnly($tmp)]);
         $r = runPhp($script, [$base . '/challenge', '--out', $tmp . '/pw.html', '--no-chrome', '--no-wayback'], $pwEnv);
         $d = json_decode($r['stdout'], true) ?: [];
-        check($r['rc'] === 0 && ($d['method'] ?? '') === 'playwright' && str_contains((string)file_get_contents($tmp . '/pw.html'), 'Rendered by stub'), 'playwright: сработал после отказа curl и chrome');
-        check(($d['tools']['playwright'] ?? false) === true && ($d['tools']['chrome'] ?? true) === false, 'playwright: tools отражает наличие инструментов');
-        $pwAttempts = array_values(array_filter($d['attempts'] ?? [], static fn ($a) => str_starts_with((string)$a['method'], 'playwright')));
-        check(count($pwAttempts) === 1 && $pwAttempts[0]['method'] === 'playwright' && $pwAttempts[0]['note'] === 'engine=chrome', 'playwright: попытка с движком в пометке');
-        $pwEnv2 = array_merge($pwEnv, ['WRF_STUB_MODE' => 'fail_direct']);
-        $r = runPhp($script, [$base . '/challenge', '--out', $tmp . '/pw2.html', '--no-chrome', '--no-wayback', '--proxy', 'http://u:SECRETPW@127.0.0.1:1'], $pwEnv2);
+        check($r['rc'] === 0 && ($d['method'] ?? '') === 'playwright' && $methods($d) === ['direct', 'playwright'] && str_contains((string)($d['attempts'][1]['note'] ?? ''), 'engine=chrome'), 'playwright: JS-заглушка → сразу playwright (движок в пометке), без curl-вариантов');
+        check(($d['tools']['playwright'] ?? false) === true && ($d['tools']['chrome'] ?? true) === false && str_contains((string)file_get_contents($tmp . '/pw.html'), 'Rendered by stub'), 'playwright: tools отражает инструменты, тело в out');
+        $upstream = startFixtureProcess(escapeshellarg(PHP_BINARY) . ' ' . escapeshellarg($root . '/tests/fixtures/upstream-proxy.php') . ' --auth u:SECRETPW --log ' . escapeshellarg($tmp . '/upstream2.log'));
+        $r = runPhp($script, [$base . '/challenge', '--out', $tmp . '/pw2.html', '--no-chrome', '--no-wayback', '--proxy', 'http://u:SECRETPW@' . $upstream['info']['listen']], array_merge($pwEnv, ['WRF_STUB_MODE' => 'fail_direct']));
         $d = json_decode($r['stdout'], true) ?: [];
-        $pwAttempts = array_values(array_filter($d['attempts'] ?? [], static fn ($a) => str_starts_with((string)$a['method'], 'playwright')));
-        check($r['rc'] === 0 && ($d['method'] ?? '') === 'playwright-proxy' && count($pwAttempts) === 2 && str_contains((string)$pwAttempts[0]['note'], 'ERR_CONNECTION_RESET'), 'playwright-proxy: после провала прямого — через прокси');
-        check(!str_contains($r['stdout'], 'SECRETPW') && !str_contains($r['stderr'], 'SECRETPW'), 'playwright-proxy: пароль прокси не попадает в stdout/stderr');
+        check($r['rc'] === 0 && ($d['method'] ?? '') === 'playwright-proxy' && $methods($d) === ['direct', 'proxy', 'playwright', 'playwright-proxy'], 'playwright-proxy: прямой не прошёл → через рабочий прокси');
+        check(!str_contains($r['stdout'], 'SECRETPW') && !str_contains($r['stderr'], 'SECRETPW'), 'playwright-proxy: пароль не попадает в stdout/stderr');
+        stopFixtureProcess($upstream);
+        $upstream = null;
         $r = runPhp($script, [$base . '/challenge', '--no-chrome', '--no-wayback', '--no-playwright'], $pwEnv);
-        $d = json_decode($r['stdout'], true) ?: [];
-        $pwAttempts = array_values(array_filter($d['attempts'] ?? [], static fn ($a) => str_starts_with((string)$a['method'], 'playwright')));
-        check($r['rc'] === 1 && $pwAttempts === [] && !str_contains(implode(';', array_column($d['attempts'] ?? [], 'note')), 'playwright'), 'no-playwright: попыток playwright нет');
-
+        check($r['rc'] === 1 && !in_array('playwright', $methods(json_decode($r['stdout'], true) ?: []), true), 'no-playwright: попыток playwright нет');
+    } else {
+        check(true, 'SKIP: node нет в PATH — способы playwright в fetch.php не проверялись');
     }
-    // ---- playwright недоступен — попытка с пометкой, чтобы было видно, почему не пробовали
-    $r = $run([$base . '/challenge', '--no-chrome', '--no-wayback'], ['PATH' => pathOnly($tmp . '/nobin')]);
-    check($r['rc'] === 1 && str_contains($notes($r['report']), 'playwright=playwright not available') && ($r['report']['tools']['playwright'] ?? true) === false, 'playwright: недоступен — пометка в attempts, tools.playwright=false');
+
+    // ---- Видео: содержимое даёт yt-dlp, перебор способов не запускается
+    $yt = 'https://www.youtube.com/watch?v=abc123';
+    @unlink($stubLog . '.args');
+    $r = $run([$yt, '--out', $tmp . '/video.md', '--proxy', 'http://user:SECRET@127.0.0.1:1'], ['PATH' => pathWith($ytdlpBin), 'WRF_STUB_LOG' => $stubLog, 'WRF_STUB_MODE' => 'ok']);
+    check($r['rc'] === 0 && ($r['report']['method'] ?? '') === 'yt-dlp' && $methods($r['report']) === ['yt-dlp'] && ($r['report']['tools']['ytdlp'] ?? false) === true, 'video: одна попытка yt-dlp, без curl и браузеров');
+    $body = (string)@file_get_contents($tmp . '/video.md');
+    check(str_contains($body, '# Тестовый ролик') && str_contains($body, '2026-11-28') && substr_count($body, 'Привет мир') === 1 && str_contains($body, 'это тест') && str_contains($body, 'субтитры yt-dlp (ru)'), 'video: markdown с метаданными и транскриптом без повторов');
+    $args = is_file($stubLog . '.args') ? (string)file_get_contents($stubLog . '.args') : '';
+    check(str_contains($args, '--config-location') && !str_contains($args, 'SECRET-IN-ARGV') && str_contains($args, "--proxy http://user:SECRET@127.0.0.1:1"), 'video: прокси ушёл в конфиг-файл (с --), в аргументах его нет');
+    check(!$leak($r) && glob(sys_get_temp_dir() . '/wrf_ytdlp_*') === [], 'video: пароля нет в выводе, рабочий каталог удалён');
+    $r = $run([$yt, '--no-ytdlp'], ['PATH' => $ytdlpBin]);
+    check($r['rc'] === 1 && $notes($r['report']) === 'yt-dlp==disabled by --no-ytdlp' && ($r['report']['diagnosis'] ?? '') === 'video', 'video: --no-ytdlp — пометка, diagnosis=video');
+    $r = $run([$yt], ['PATH' => $nobin]);
+    check($r['rc'] === 1 && $notes($r['report']) === 'yt-dlp==yt-dlp not available' && str_contains((string)($r['report']['hint'] ?? ''), 'yt-dlp') && ($r['report']['diagnosis'] ?? '') === 'video', 'video: без yt-dlp — подсказка установить, diagnosis=video');
+    $r = $run([$yt, '--proxy', 'http://user:SECRET@127.0.0.1:1'], ['PATH' => $ytdlpBin, 'WRF_STUB_LOG' => $stubLog, 'WRF_STUB_MODE' => 'fail']);
+    check($r['rc'] === 1 && str_starts_with((string)($r['report']['attempts'][0]['note'] ?? ''), 'yt-dlp: ERROR') && !str_contains((string)($r['report']['attempts'][0]['note'] ?? ''), 'SECRET') && !str_contains((string)($r['report']['attempts'][0]['note'] ?? ''), '127.0.0.1:1'), 'video: ошибка yt-dlp — в пометке, адрес прокси замаскирован');
+    $r = $run([$yt, '--out', $tmp . '/video2.md'], ['PATH' => pathWith($ytdlpBin), 'WRF_STUB_LOG' => $stubLog, 'WRF_STUB_MODE' => 'nosubs']);
+    check($r['rc'] === 0 && ($r['report']['attempts'][0]['note'] ?? '') === 'no subtitles' && str_contains((string)file_get_contents($tmp . '/video2.md'), 'только метаданные'), 'video: без субтитров — метаданные, пометка no subtitles');
+    $r = $run(['https://vk.com/video-1_2', '--out', $tmp . '/v3.md'], ['PATH' => pathWith($ytdlpBin), 'WRF_STUB_LOG' => $stubLog, 'WRF_STUB_MODE' => 'ok']);
+    check($r['rc'] === 0 && ($r['report']['method'] ?? '') === 'yt-dlp', 'video: vk.com/video — тоже видео');
 
     // ---- Флаги не глотают следующий аргумент; --out по умолчанию в /tmp
-    $r = $run(['--no-wayback', '--no-chrome', $base . '/ok'], ['PATH' => pathOnly($tmp . '/nobin')]);
+    $r = $run(['--no-wayback', '--no-chrome', '--no-playwright', $base . '/ok'], ['PATH' => $nobin]);
     check($r['rc'] === 0 && ($r['report']['url'] ?? '') === $base . '/ok' && str_starts_with((string)($r['report']['out'] ?? ''), '/tmp/wrf_') && str_ends_with((string)($r['report']['out'] ?? ''), '.html'), 'flags: флаги перед URL, out по умолчанию /tmp/wrf_<hash>.html');
     if (is_file((string)($r['report']['out'] ?? ''))) {
         unlink((string)$r['report']['out']);

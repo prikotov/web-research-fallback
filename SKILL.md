@@ -4,8 +4,8 @@ description: "Доступ к сайтам, которые не открываю
 license: MIT
 package: https://github.com/prikotov/web-research-fallback
 version: 0.1.0
-updated: 2026-11-29 03:46 UTC
-hash: 593a80b94d83009c9cc4404886a1a206abb4ae3c22388283208b5c75ece7cb0d
+updated: 2026-11-29 04:15 UTC
+hash: b4235b6d44acb3f9ede9dd8ac945c1c670c4d0dc68babe82a6653d9f2e7d3977
 ---
 
 # Web Research Fallback
@@ -23,8 +23,10 @@ JS-challenge («Just a moment», «Client Challenge»). Не делай выво
 Адрес источника неизвестен — сначала найди кандидатов (`search.php`), затем
 открывай каждый через `fetch.php`.
 
-Навык не нужен, когда страница открылась обычным запросом. Навык получает тело
-страницы (HTML или markdown) и не работает с видео и аудио.
+Навык не нужен, когда страница открылась обычным запросом.
+
+Адрес видеохостинга (youtube.com, rutube.ru, vimeo.com…) — тоже сюда: `fetch.php` отдаст
+метаданные ролика и транскрипт субтитров через `yt-dlp`. Нужен сам видеофайл — не сюда.
 
 ## Как использовать
 
@@ -32,11 +34,11 @@ JS-challenge («Just a moment», «Client Challenge»). Не делай выво
 
 **Шаг 1: получить тело страницы, когда адрес известен**
 
-Запусти `fetch.php`. Скрипт сам перебирает способы доступа (curl → браузеры → reader-сервисы →
-архив) до первого успеха и сохраняет тело в файл.
+Запусти `fetch.php`. Скрипт выбирает следующий способ по типу отказа (сеть → прокси; JS-заглушка
+→ браузер; 404/401/5xx → архив; видео → `yt-dlp`) и сохраняет тело в файл.
 
 ```bash
-php <skill-dir>/scripts/fetch.php URL [--out FILE] [--timeout N] [--proxy URL] [--no-wayback] [--no-chrome] [--no-playwright]
+php <skill-dir>/scripts/fetch.php URL [--out FILE] [--timeout N] [--proxy URL] [--no-wayback] [--no-chrome] [--no-playwright] [--no-ytdlp]
 ```
 
 | Опция | Описание | Значения | По умолчанию |
@@ -48,6 +50,7 @@ php <skill-dir>/scripts/fetch.php URL [--out FILE] [--timeout N] [--proxy URL] [
 | `--no-wayback` | Не ходить в Wayback | флаг | выключено |
 | `--no-chrome` | Не запускать headless Chrome (напрямую и через ретранслятор) | флаг | выключено |
 | `--no-playwright` | Не запускать Playwright | флаг | выключено |
+| `--no-ytdlp` | Не вызывать yt-dlp для видеохостов | флаг | выключено |
 
 Результат шага: тело страницы — в файле `out`; JSON-отчёт — в stdout.
 
@@ -111,25 +114,31 @@ stdout — JSON; предупреждения — в stderr. Код выхода
 |------|----------|
 | `url` | Адрес, который проверяли |
 | `ok` | Получено ли тело (200 без JS-challenge) |
-| `method` | Каким способом взято: direct / direct-browser / proxy / chrome / chrome-proxy / playwright / playwright-proxy / jina / tavily / wayback и их вариации |
+| `method` | Каким способом взято: direct / direct-browser / proxy / chrome / chrome-proxy / playwright / playwright-proxy / jina / tavily / yt-dlp / wayback и их вариации |
 | `status`, `bytes` | HTTP-статус и размер тела |
-| `out` | Путь к сохранённому телу: `.html`, для jina и tavily — `.md` |
+| `out` | Путь к сохранённому телу: `.html`; `.md` для jina, tavily и yt-dlp |
 | `final_url` | Итоговый адрес после редиректов (для цитирования) |
 | `proxy_available` | Был ли прокси в рантайме |
 | `hint` | При TLS-отказе: причина и официальная ссылка установки сертификатов НУЦ Минцифры |
 | `attempts[]` | Каждая попытка: `method`, `status`, `note` (`challenge`, `js-shell`, `empty body`, `curl errno N`, `no snapshot`, `engine=<движок>` для playwright: `chrome` — системный Google Chrome, `chromium` — сборка Playwright, `firefox`, `webkit`; `not available` для недоступного инструмента) |
-| `tools` | Какие браузерные способы доступны в этом окружении: `chrome`, `relay`, `playwright` (true/false) |
+| `tools` | Какие инструменты доступны в этом окружении: `chrome`, `relay`, `playwright`, `ytdlp` (true/false) |
+| `diagnosis` | При `ok=false` — тип отказа сайта: `network` (маршрут), `tls` (сертификат), `forbidden` (403), `rate` (429), `js` (JS-заглушка), `auth` (401), `gone` (404/410), `server` (5xx), `video`; при успехе `null` |
 | `error` | Текст ошибки ввода или `null` |
 
 - `method=chrome` / `chrome-proxy` / `playwright` / `playwright-proxy` / `jina`: тело получено
   рендером (браузер или reader); `-proxy` — с другим exit IP через ваш прокси;
+- `method=yt-dlp`: markdown с метаданными ролика и транскриптом; пометка попытки `subtitles=<язык>`
+  или `no subtitles` (метаданные без текста — не пересказывать ролик по одному описанию);
 - `method=tavily`: тело — raw_content из tavily extract (нужен ключ в конфиге).
   У jina и tavily тело — markdown, разбирать как markdown, не как HTML.
 - `ok=false` не значит «источника нет»: смотри `attempts` (где сломалось) и
   пробуй другие источники. Цепочку способов скрипт проходит сам;
   порядок и обоснования — в README.
-- `tools.playwright=false` или `attempts` с `not available` — инструмент не установлен
-  (node с модулем playwright, Chrome, pcntl): установку решает пользователь, условия — в README.
+- `attempts` с `not available` — инструмент не установлен (Chrome, node с модулем playwright,
+  pcntl, yt-dlp): установку решает пользователь, условия — в README.
+- `diagnosis` подсказывает, что говорить пользователю: `network`/`tls` — маршрут и доверие
+  лечатся настройками машины; `auth`/`gone` — источник закрыт или удалён, ищи другой;
+  `js` после всех способов — содержимое не получено, не додумывать.
 - Предупреждения (например, пополнение .gitignore) — в stderr, не в отчёте.
 
 ### search.php

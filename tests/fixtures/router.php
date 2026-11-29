@@ -32,6 +32,13 @@ switch ($p) {
         // WAF режет всех: 403 независимо от UA — браузер может пройти
         $send(403, '<html><body><h1>403 Forbidden</h1></body></html>');
         break;
+    case '/auth401':
+        // бот-фильтр или закрытый раздел: 401 без тела
+        $send(401, '<html><body>Unauthorized</body></html>');
+        break;
+    case '/boom':
+        $send(500, '<html><body>Internal Server Error</body></html>');
+        break;
     case '/challenge':
         $send(200, '<html><head><title>Just a moment...</title></head><body>Checking your browser before accessing the site.</body></html>');
         break;
