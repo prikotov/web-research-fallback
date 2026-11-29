@@ -251,6 +251,11 @@ try {
     check(WrfClient::json3ToText('{"events":[{"segs":[{"utf8":"Раз "},{"utf8":"два\n"}]},{"segs":[{"utf8":"три\n"}]},{"segs":[{"utf8":"три\n"}]}]}') === "Раз два\nтри", 'json3ToText: сегменты склеиваются, повторы строк убираются');
     $masked = WrfClient::maskProxy('ERROR: proxy https://u:SECRET@ph.example:8443 failed; also ph.example:8443 and http://x:SECRET@ph.example:8443/y', 'https://u:SECRET@ph.example:8443');
     check(!str_contains($masked, 'SECRET') && !str_contains($masked, 'ph.example') && str_contains($masked, '[proxy]'), 'maskProxy: адрес прокси и чужие user:pass@ замаскированы');
+    $domWrapper = "<!DOCTYPE html><html><head><meta name=\"color-scheme\" content=\"light dark\"></head><body><pre>WEBVTT\n\n00:00:00.000 --> 00:00:02.000\nA &amp; B\n</pre></body></html>";
+    check(WrfClient::textFromDom($domWrapper) === "WEBVTT\n\n00:00:00.000 --> 00:00:02.000\nA & B\n", 'textFromDom: DOM-обёртка браузера → текст, сущности декодированы');
+    check(WrfClient::textFromDom("WEBVTT\nplain") === "WEBVTT\nplain", 'textFromDom: не обёртка — как есть');
+    check(WrfClient::isSubtitleBody("\xEF\xBB\xBFWEBVTT\n", 'vtt') && WrfClient::isSubtitleBody('{"events":[]}', 'json3'), 'isSubtitleBody: VTT с BOM и json3');
+    check(!WrfClient::isSubtitleBody('<html><head><title>Sorry...</title></head><body></body></html>', 'vtt') && !WrfClient::isSubtitleBody('{"error":1}', 'json3') && !WrfClient::isSubtitleBody('', 'vtt'), 'isSubtitleBody: страница «Sorry…», json без events, пусто — false');
     $masked2 = WrfClient::maskProxy('ERROR: [generic] dp-home:WeiX0eiVie0@www1.example.org: Unsupported proxy URL', 'https://dp-home:WeiX0eiVie0@www1.example.org:8443');
     check(!str_contains($masked2, 'WeiX0eiVie0') && !str_contains($masked2, 'dp-home') && !str_contains($masked2, 'www1.example.org'), 'maskProxy: user:pass@host без схемы и отдельные логин/пароль/хост');
     check(WrfClient::maskProxy('plain', null) === 'plain', 'maskProxy: без прокси текст не меняется');

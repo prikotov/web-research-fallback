@@ -32,6 +32,14 @@ switch ($p) {
         // WAF режет всех: 403 независимо от UA — браузер может пройти
         $send(403, '<html><body><h1>403 Forbidden</h1></body></html>');
         break;
+    case '/subs.vtt':
+        // субтитры: отдаются любому клиенту
+        $send(200, "WEBVTT\n\n00:00:00.000 --> 00:00:02.000\nОригинал <c> строка</c>\n\n00:00:02.000 --> 00:00:04.000\nОригинал строка\nвторая строка\n", 'text/vtt; charset=utf-8');
+        break;
+    case '/subs-blocked.vtt':
+        // автоперевод: YouTube отвечает 429 без browser-impersonation
+        $send(429, '', 'text/plain');
+        break;
     case '/auth401':
         // бот-фильтр или закрытый раздел: 401 без тела
         $send(401, '<html><body>Unauthorized</body></html>');

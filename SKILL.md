@@ -4,8 +4,8 @@ description: "Доступ к сайтам, которые не открываю
 license: MIT
 package: https://github.com/prikotov/web-research-fallback
 version: 0.1.0
-updated: 2026-11-29 04:15 UTC
-hash: b4235b6d44acb3f9ede9dd8ac945c1c670c4d0dc68babe82a6653d9f2e7d3977
+updated: 2026-11-29 04:47 UTC
+hash: 6c3a335bc8c4c2bafbb923903bf7c1ef5fda06797e1e284781821e80e3a27fc5
 ---
 
 # Web Research Fallback
@@ -38,7 +38,7 @@ JS-challenge («Just a moment», «Client Challenge»). Не делай выво
 → браузер; 404/401/5xx → архив; видео → `yt-dlp`) и сохраняет тело в файл.
 
 ```bash
-php <skill-dir>/scripts/fetch.php URL [--out FILE] [--timeout N] [--proxy URL] [--no-wayback] [--no-chrome] [--no-playwright] [--no-ytdlp]
+php <skill-dir>/scripts/fetch.php URL [--out FILE] [--timeout N] [--proxy URL] [--no-wayback] [--no-chrome] [--no-playwright] [--no-ytdlp] [--subs origin,ru,en]
 ```
 
 | Опция | Описание | Значения | По умолчанию |
@@ -51,6 +51,7 @@ php <skill-dir>/scripts/fetch.php URL [--out FILE] [--timeout N] [--proxy URL] [
 | `--no-chrome` | Не запускать headless Chrome (напрямую и через ретранслятор) | флаг | выключено |
 | `--no-playwright` | Не запускать Playwright | флаг | выключено |
 | `--no-ytdlp` | Не вызывать yt-dlp для видеохостов | флаг | выключено |
+| `--subs` | Приоритет языков субтитров; `origin` — язык ролика | коды через запятую | `origin,ru,en` |
 
 Результат шага: тело страницы — в файле `out`; JSON-отчёт — в stdout.
 
@@ -127,8 +128,11 @@ stdout — JSON; предупреждения — в stderr. Код выхода
 
 - `method=chrome` / `chrome-proxy` / `playwright` / `playwright-proxy` / `jina`: тело получено
   рендером (браузер или reader); `-proxy` — с другим exit IP через ваш прокси;
-- `method=yt-dlp`: markdown с метаданными ролика и транскриптом; пометка попытки `subtitles=<язык>`
-  или `no subtitles` (метаданные без текста — не пересказывать ролик по одному описанию);
+- `method=yt-dlp`: markdown с метаданными ролика и транскриптом; пометка попытки
+  `subtitles=<язык> via <способ>; failed: <язык>:<причина>` или `no subtitles: <причины>`.
+  По умолчанию берётся оригинал (точные цитаты), перевод на русский — задача агента;
+  нужен другой язык — `--subs ru,origin`. Метаданные без текста — не пересказывать ролик
+  по одному описанию;
 - `method=tavily`: тело — raw_content из tavily extract (нужен ключ в конфиге).
   У jina и tavily тело — markdown, разбирать как markdown, не как HTML.
 - `ok=false` не значит «источника нет»: смотри `attempts` (где сломалось) и

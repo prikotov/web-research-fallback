@@ -66,6 +66,7 @@ yt-dlp, wayback, wayback-proxy. `diagnosis` — класс отказа сайт
 (`WrfClient::relayStop`).
 
 **Контракт способа yt-dlp** (`WrfClient::ytdlpExtract`): markdown с метаданными и транскриптом;
+субтитры скачивает навык (downloader-цепочка из fetch.php), порядок языков — `--subs`;
 прокси — только через конфиг-файл 0600 (`--proxy` в конфиге, без `--` строка станет позиционным
 аргументом), адрес прокси маскируется (`WrfClient::maskProxy`, включая `user:pass@host` без схемы).
 

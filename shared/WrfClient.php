@@ -1010,12 +1010,45 @@ final class WrfClient
     }
 
     /**
-     * Содержимое видеоролика через yt-dlp: метаданные и субтитры (ru, en, затем любые) → markdown.
+     * Текст из DOM-обёртки браузера: Chrome/Playwright показывают text/* как
+     * <html><head>…</head><body><pre>текст</pre></body></html>. Не обёртка — вернуть как есть.
+     */
+    public static function textFromDom(string $dom): string
+    {
+        if (preg_match('~^\s*(?:<!DOCTYPE html>)?<html>\s*<head[^>]*>.*?</head>\s*<body>\s*<pre[^>]*>(.*)</pre>\s*</body>\s*</html>\s*$~is', $dom, $m)) {
+            return html_entity_decode($m[1], ENT_QUOTES | ENT_HTML5, 'UTF-8');
+        }
+        return $dom;
+    }
+
+    /** Это тело — субтитры (WebVTT или json3), а не страница «Sorry…» или ошибка. */
+    public static function isSubtitleBody(string $body, string $ext): bool
+    {
+        $body = preg_replace('~^\xEF\xBB\xBF~', '', $body);
+        if ($ext === 'json3') {
+            $d = json_decode($body, true);
+            return is_array($d) && isset($d['events']) && is_array($d['events']);
+        }
+        return (bool)preg_match('~^\s*WEBVTT~', $body);
+    }
+
+    /**
+     * Содержимое видеоролика через yt-dlp: метаданные → markdown; субтитры скачивает сам навык.
+     *
+     * yt-dlp отдаёт подписанные URL субтитров (requested_subtitles), но сам часто не может их
+     * скачать без browser-impersonation (YouTube отвечает 429). Поэтому файлы субтитров, которые
+     * yt-dlp успел записать, используются, а остальные скачиваются по URL цепочкой $downloader
+     * (curl → браузеры). Языки перебираются в порядке запроса; автоперевод бывает заблокирован
+     * («Sorry…», 429) — тогда берётся следующий язык (обычно оригинал), и пометка это указывает.
+     *
      * Прокси — через конфиг-файл с правами 0600 во временном каталоге, не через аргументы.
+     * @param callable|null $downloader fn(string $url): array{body:string,status:int,note:string,method:string}
      * @param string $workDir каталог для конфига и субтитров (удаляет вызывающая сторона)
+     * @param string $langs приоритет языков через запятую; «origin» — язык ролика (по умолчанию origin,ru,en:
+     *                    оригинал точнее для цитат, перевод делает агент)
      * @return array{body:string,status:int,note:string,url:string,engine:?string}
      */
-    public static function ytdlpExtract(string $url, ?string $proxy, int $timeout, string $workDir): array
+    public static function ytdlpExtract(string $url, ?string $proxy, int $timeout, string $workDir, ?callable $downloader = null, string $langs = 'origin,ru,en'): array
     {
         $bin = self::ytdlpBin();
         if ($bin === null) {
@@ -1037,11 +1070,9 @@ final class WrfClient
         $socket = max(5, min($timeout, 20));
         $cmd = escapeshellarg($bin)
             . ' --config-location ' . escapeshellarg($conf)
-            . ' --skip-download --write-subs --write-auto-subs --sub-langs "ru,en" --sub-format "vtt/json3/best"'
+            . ' --skip-download --sub-langs "ru,en" --write-auto-subs'
             . ' --socket-timeout ' . $socket . ' --no-progress --no-warnings --ignore-config'
             . ' --print-json --paths ' . escapeshellarg($workDir) . ' -o "%(id)s.%(ext)s" ' . escapeshellarg($url) . ' 2>&1';
-        $lines = [];
-        $rc = 0;
         $proc = proc_open($cmd, [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes);
         if (!is_resource($proc)) {
             @unlink($conf);
@@ -1056,13 +1087,11 @@ final class WrfClient
             $buffer .= (string)stream_get_contents($pipes[1]) . (string)stream_get_contents($pipes[2]);
             $st = proc_get_status($proc);
             if (!$st['running']) {
-                $rc = (int)$st['exitcode'];
                 $buffer .= (string)stream_get_contents($pipes[1]) . (string)stream_get_contents($pipes[2]);
                 break;
             }
             if (microtime(true) > $deadline) {
                 proc_terminate($proc, SIGKILL);
-                $rc = 137;
                 break;
             }
             usleep(100000);
@@ -1090,43 +1119,110 @@ final class WrfClient
                 }
             }
             $err = mb_substr(self::maskProxy(preg_replace('~\x1b\[[0-9;]*m~', '', $err), $proxy), 0, 200);
-            return ['body' => '', 'status' => 0, 'note' => 'yt-dlp: ' . ($err !== '' ? $err : 'exit ' . $rc), 'url' => $url, 'engine' => null];
+            return ['body' => '', 'status' => 0, 'note' => 'yt-dlp: ' . ($err !== '' ? $err : 'no output'), 'url' => $url, 'engine' => null];
         }
-        // субтитры: ru, затем en, затем любые; vtt или json3
-        $files = array_merge(glob($workDir . '/*.vtt') ?: [], glob($workDir . '/*.json3') ?: []);
-        $pick = null;
-        foreach (['ru', 'en'] as $lang) {
-            foreach ($files as $f) {
-                if (preg_match('~\.' . $lang . '\.(vtt|json3)$~', $f)) {
-                    $pick = $f;
-                    break 2;
+
+        // Субтитры скачивает сам навык (yt-dlp без browser-impersonation получает 429). Кандидаты — в порядке $langs
+        // (по умолчанию оригинал → ru → en), внутри языка ручные дорожки раньше автоматических; автопереводы
+        // (код вида «ru-en») не пробуем — YouTube блокирует их чаще всего, а перевод надёжнее сделать из транскрипта.
+        $manual = is_array($meta['subtitles'] ?? null) ? $meta['subtitles'] : [];
+        $auto = is_array($meta['automatic_captions'] ?? null) ? $meta['automatic_captions'] : [];
+        $origin = strtolower((string)($meta['language'] ?? ''));
+        $pickTrack = static function (array $tracks, string $lang): ?array {
+            $list = $tracks[$lang] ?? null;
+            if (!is_array($list) || $list === []) {
+                return null;
+            }
+            foreach (['vtt', 'json3'] as $ext) {
+                foreach ($list as $t) {
+                    if (is_array($t) && ($t['ext'] ?? '') === $ext && is_string($t['url'] ?? null) && $t['url'] !== '') {
+                        return ['ext' => $ext, 'url' => $t['url']];
+                    }
                 }
             }
+            $t = $list[0] ?? null;
+            return is_array($t) && is_string($t['url'] ?? null) && $t['url'] !== '' ? ['ext' => (string)($t['ext'] ?? 'vtt'), 'url' => $t['url']] : null;
+        };
+        $candidates = [];
+        $order = [];
+        foreach (preg_split('~\s*,\s*~', (string)$langs) ?: [] as $want) {
+            $want = strtolower(trim((string)$want));
+            if ($want === 'origin') {
+                $want = $origin;
+            }
+            if ($want !== '' && !in_array($want, $order, true)) {
+                $order[] = $want;
+            }
         }
-        $pick ??= $files[0] ?? null;
+        foreach ($order as $l) {
+            if ($l === '' || str_contains((string)$l, '-')) {
+                continue;
+            }
+            $tr = $pickTrack($manual, (string)$l);
+            if ($tr === null) {
+                $tr = $pickTrack($auto, (string)$l);
+                if ($tr !== null) {
+                    $tr['kind'] = 'авто';
+                }
+            } else {
+                $tr['kind'] = 'ручные';
+            }
+            if ($tr !== null) {
+                $candidates[(string)$l] = $tr;
+            }
+        }
         $transcript = '';
         $lang = null;
-        if ($pick !== null) {
-            $raw = (string)file_get_contents($pick);
-            $transcript = str_ends_with($pick, '.json3') ? self::json3ToText($raw) : self::vttToText($raw);
-            $lang = preg_match('~\.([a-z\-]+)\.(vtt|json3)$~', basename($pick), $m) ? $m[1] : null;
+        $kind = null;
+        $via = null;
+        $failed = [];
+        $downloader ??= static fn (string $u): array => [
+            'method' => $proxy !== null ? 'curl-proxy' : 'curl',
+        ] + self::fetch($u, $proxy, self::UA_BROWSER, max(5, min($timeout, 30)), null, self::BROWSER_HEADERS);
+        foreach ($candidates as $l => $tr) {
+            $r = $downloader($tr['url']);
+            $body = (string)($r['body'] ?? '');
+            if ((int)($r['status'] ?? 0) !== 200 || $body === '') {
+                $failed[] = $l . ':' . ((int)($r['status'] ?? 0) ?: 'error');
+                continue;
+            }
+            $body = self::textFromDom($body);
+            if (!self::isSubtitleBody($body, $tr['ext'])) {
+                // страница «Sorry…», consent или пустой ответ — YouTube блокирует этот трек
+                $failed[] = $l . ':blocked';
+                continue;
+            }
+            $transcript = $tr['ext'] === 'json3' ? self::json3ToText($body) : self::vttToText($body);
+            $lang = (string)$l;
+            $kind = (string)$tr['kind'];
+            $via = (string)($r['method'] ?? 'curl');
+            break;
+        }
+        if ($transcript === '') {
+            $lang = $kind = $via = null;
         }
         $title = (string)($meta['title'] ?? '');
         $date = (string)($meta['upload_date'] ?? '');
-        if ($date !== '' && strlen($date) === 8) {
+        if (strlen($date) === 8) {
             $date = substr($date, 0, 4) . '-' . substr($date, 4, 2) . '-' . substr($date, 6, 2);
         }
         $dur = (int)($meta['duration'] ?? 0);
         $duration = $dur > 0 ? sprintf('%d:%02d:%02d', intdiv($dur, 3600), intdiv($dur % 3600, 60), $dur % 60) : '';
+        $origin = (string)($meta['language'] ?? '');
         $md = "# {$title}\n\n"
             . '- Автор: ' . (string)($meta['uploader'] ?? ($meta['channel'] ?? '')) . "\n"
             . '- Дата публикации: ' . $date . "\n"
             . ($duration !== '' ? '- Длительность: ' . $duration . "\n" : '')
+            . '- Язык ролика: ' . ($origin !== '' ? $origin : 'не указан') . "\n"
             . '- Адрес: ' . (string)($meta['webpage_url'] ?? $url) . "\n"
-            . '- Источник текста: ' . ($transcript !== '' ? 'субтитры yt-dlp (' . $lang . ')' : 'только метаданные — субтитров нет') . "\n\n"
+            . '- Источник текста: ' . ($transcript !== ''
+                ? 'субтитры (' . $lang . ($origin === '' ? '' : ($lang !== $origin ? ' — перевод' : ' — оригинал')) . ($kind ? ', ' . $kind : '') . ($via ? ', ' . $via : '') . ')'
+                : 'только метаданные — субтитров нет' . ($failed !== [] ? ' (' . implode(', ', $failed) . ')' : '') . ($candidates === [] ? ' — у ролика нет дорожек' : '')) . "\n\n"
             . "## Описание\n\n" . trim((string)($meta['description'] ?? '')) . "\n\n"
             . ($transcript !== '' ? "## Транскрипт ({$lang})\n\n{$transcript}\n" : '');
-        $note = $transcript !== '' ? 'subtitles=' . $lang : 'no subtitles';
+        $note = $transcript !== ''
+            ? 'subtitles=' . $lang . ($via ? ' via ' . $via : '') . ($failed !== [] ? '; failed: ' . implode(', ', $failed) : '')
+            : 'no subtitles' . ($failed !== [] ? ': ' . implode(', ', $failed) : '');
         return ['body' => $md, 'status' => 200, 'note' => $note, 'url' => (string)($meta['webpage_url'] ?? $url), 'engine' => 'yt-dlp'];
     }
 

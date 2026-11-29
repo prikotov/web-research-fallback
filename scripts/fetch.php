@@ -5,7 +5,7 @@ declare(strict_types=1);
 /**
  * fetch.php — получает содержимое адреса; следующий способ выбирается по типу отказа, а не по номеру в списке.
  *
- *   php <skill-dir>/scripts/fetch.php URL [--out FILE] [--timeout N] [--proxy URL] [--no-wayback] [--no-chrome] [--no-playwright] [--no-ytdlp]
+ *   php <skill-dir>/scripts/fetch.php URL [--out FILE] [--timeout N] [--proxy URL] [--no-wayback] [--no-chrome] [--no-playwright] [--no-ytdlp] [--subs origin,ru,en]
  *
  * Диагнозы (WrfClient::diagnose) и что за ними следует:
  *   сеть (DNS/connect/timeout)       → смена маршрута: прокси; затем открытый http-вариант (SNI/DPI-блок) → архив
@@ -23,7 +23,7 @@ declare(strict_types=1);
  */
 require_once dirname(__DIR__) . '/shared/WrfClient.php';
 
-const USAGE = 'usage: php <skill-dir>/scripts/fetch.php URL [--out FILE] [--timeout N] [--proxy URL] [--no-wayback] [--no-chrome] [--no-playwright] [--no-ytdlp]';
+const USAGE = 'usage: php <skill-dir>/scripts/fetch.php URL [--out FILE] [--timeout N] [--proxy URL] [--no-wayback] [--no-chrome] [--no-playwright] [--no-ytdlp] [--subs origin,ru,en]';
 
 [$pos, $opt] = WrfClient::argv($argv, ['no-wayback', 'no-chrome', 'no-playwright', 'no-ytdlp']);
 
@@ -42,6 +42,12 @@ if ($url === null) {
 } elseif ($timeout === null) {
     $error = '--timeout: expected an integer >= 1';
 }
+// приоритет языков субтитров: «origin» (язык ролика) и коды языков через запятую
+$subs = is_string($opt['subs'] ?? null) ? $opt['subs'] : 'origin,ru,en';
+if ($error === null && !preg_match('~^(origin|[a-z]{2,3})(,(origin|[a-z]{2,3}))*$~i', str_replace(' ', '', $subs))) {
+    $error = '--subs: expected comma-separated language codes, e.g. origin,ru,en';
+}
+$subs = strtolower(str_replace(' ', '', $subs));
 
 $tools = [
     'chrome' => WrfClient::chromeBin() !== null,
@@ -94,6 +100,53 @@ if ($error === null) {
     $proxy = WrfClient::loadProxy(is_string($opt['proxy'] ?? null) && $opt['proxy'] !== '' ? $opt['proxy'] : null);
     $urlHttp = $url; // адрес, по которому сайт отвечает по HTTP (может стать вариантом схемы)
 
+    // Скачиватель субтитров по URL из yt-dlp (YouTube отвечает 429 без browser-impersonation):
+    // curl через прокси → curl напрямую → Chrome через ретранслятор → Chrome → Playwright.
+    $subtitleDownloader = function (string $u) use ($proxy, $tools, $opt, $timeout): array {
+        $last = ['body' => '', 'status' => 0, 'note' => '', 'url' => $u, 'method' => 'curl'];
+        // при настроенном прокси — только прокси-маршрут: прямой для видеохостов из РФ обычно заблокирован
+        $curlTries = $proxy !== null ? [['curl-proxy', $proxy, $timeout]] : [['curl', null, $timeout]];
+        foreach ($curlTries as [$m, $p, $t]) {
+            $r = WrfClient::fetch($u, $p, WrfClient::UA_BROWSER, $t, null, WrfClient::BROWSER_HEADERS);
+            if ($r['status'] === 200 && $r['body'] !== '') {
+                return $r + ['method' => $m];
+            }
+            $last = $r + ['method' => $m];
+        }
+        if ($tools['chrome'] && !isset($opt['no-chrome'])) {
+            if ($proxy !== null) {
+                if ($tools['relay']) {
+                    $relay = WrfClient::relayStart($proxy);
+                    if ($relay !== null) {
+                        try {
+                            $r = WrfClient::chromeFetch($u, $timeout * 1000, $relay['url']);
+                        } finally {
+                            WrfClient::relayStop($relay);
+                        }
+                        if ($r['status'] === 200 && $r['body'] !== '') {
+                            return $r + ['method' => 'chrome-proxy'];
+                        }
+                    }
+                }
+            } else {
+                $r = WrfClient::chromeFetch($u, $timeout * 1000);
+                if ($r['status'] === 200 && $r['body'] !== '') {
+                    return $r + ['method' => 'chrome'];
+                }
+            }
+        }
+        if ($tools['playwright'] && !isset($opt['no-playwright'])) {
+            $out = (string)tempnam(sys_get_temp_dir(), 'wrf_pw_');
+            $r = WrfClient::playwrightRender($u, $proxy, $timeout, $out);
+            $body = is_file($out) ? (string)file_get_contents($out) : '';
+            @unlink($out);
+            if ($r['status'] === 200 && $body !== '') {
+                return ['body' => $body, 'status' => 200, 'note' => '', 'url' => $u, 'method' => $proxy !== null ? 'playwright-proxy' : 'playwright'];
+            }
+        }
+        return $last;
+    };
+
     if ($video) {
         // Видеохостинг: содержимое — метаданные и субтитры — даёт yt-dlp; браузеры и архив не нужны.
         if (isset($opt['no-ytdlp'])) {
@@ -103,7 +156,7 @@ if ($error === null) {
         } else {
             $work = sys_get_temp_dir() . '/wrf_ytdlp_' . bin2hex(random_bytes(4));
             try {
-                $record('yt-dlp', WrfClient::ytdlpExtract($url, $proxy, $timeout, $work), 'yt-dlp', true);
+                $record('yt-dlp', WrfClient::ytdlpExtract($url, $proxy, $timeout, $work, $subtitleDownloader, $subs), 'yt-dlp', true);
             } finally {
                 if (is_dir($work)) {
                     foreach (glob($work . '/*') ?: [] as $f) {

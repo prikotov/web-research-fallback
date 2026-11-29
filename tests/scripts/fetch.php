@@ -138,25 +138,55 @@ try {
         check(true, 'SKIP: node нет в PATH — способы playwright в fetch.php не проверялись');
     }
 
-    // ---- Видео: содержимое даёт yt-dlp, перебор способов не запускается
+    // ---- Видео: содержимое даёт yt-dlp; субтитры скачивает навык; перебор способов не запускается
     $yt = 'https://www.youtube.com/watch?v=abc123';
+    $upstream = startFixtureProcess(escapeshellarg(PHP_BINARY) . ' ' . escapeshellarg($root . '/tests/fixtures/upstream-proxy.php') . ' --auth user:SECRET --log ' . escapeshellarg($tmp . '/upstream-video.log'));
+    $upAddr = (string)($upstream['info']['listen'] ?? '127.0.0.1:9');
+    $ytEnv = ['PATH' => pathWith($ytdlpBin), 'WRF_STUB_LOG' => $stubLog, 'WRF_STUB_FIX' => $base];
     @unlink($stubLog . '.args');
-    $r = $run([$yt, '--out', $tmp . '/video.md', '--proxy', 'http://user:SECRET@127.0.0.1:1'], ['PATH' => pathWith($ytdlpBin), 'WRF_STUB_LOG' => $stubLog, 'WRF_STUB_MODE' => 'ok']);
-    check($r['rc'] === 0 && ($r['report']['method'] ?? '') === 'yt-dlp' && $methods($r['report']) === ['yt-dlp'] && ($r['report']['tools']['ytdlp'] ?? false) === true, 'video: одна попытка yt-dlp, без curl и браузеров');
+    $r = $run([$yt, '--out', $tmp . '/video.md', '--proxy', 'http://user:SECRET@' . $upAddr], $ytEnv + ['WRF_STUB_MODE' => 'ok']);
+    check($r['rc'] === 0 && ($r['report']['method'] ?? '') === 'yt-dlp' && $methods($r['report']) === ['yt-dlp'] && ($r['report']['tools']['ytdlp'] ?? false) === true && array_key_exists('diagnosis', $r['report']) && $r['report']['diagnosis'] === null, 'video: одна попытка yt-dlp, без curl и браузеров');
     $body = (string)@file_get_contents($tmp . '/video.md');
-    check(str_contains($body, '# Тестовый ролик') && str_contains($body, '2026-11-28') && substr_count($body, 'Привет мир') === 1 && str_contains($body, 'это тест') && str_contains($body, 'субтитры yt-dlp (ru)'), 'video: markdown с метаданными и транскриптом без повторов');
+    check(str_contains($body, '# Тестовый ролик') && str_contains($body, '2026-11-28') && substr_count($body, 'Оригинал строка') === 1 && str_contains($body, 'вторая строка') && str_contains($body, 'субтитры (ru, ручные, curl-proxy)'), 'video: markdown с метаданными и транскриптом без повторов; дорожка скачана навыком через прокси');
+    check(($r['report']['attempts'][0]['note'] ?? '') === 'subtitles=ru via curl-proxy', 'video: пометка — язык и способ скачивания');
     $args = is_file($stubLog . '.args') ? (string)file_get_contents($stubLog . '.args') : '';
-    check(str_contains($args, '--config-location') && !str_contains($args, 'SECRET-IN-ARGV') && str_contains($args, "--proxy http://user:SECRET@127.0.0.1:1"), 'video: прокси ушёл в конфиг-файл (с --), в аргументах его нет');
+    check(str_contains($args, '--config-location') && !str_contains($args, 'SECRET-IN-ARGV') && str_contains($args, "--proxy http://user:SECRET@127.0.0.1:") && !str_contains($args, '--write-subs'), 'video: прокси — в конфиге (с --), не в аргументах; yt-dlp субтитры сам не качает');
     check(!$leak($r) && glob(sys_get_temp_dir() . '/wrf_ytdlp_*') === [], 'video: пароля нет в выводе, рабочий каталог удалён');
+    check(is_file($tmp . '/upstream-video.log') && str_contains((string)file_get_contents($tmp . '/upstream-video.log'), 'subs.vtt auth=ok'), 'video: запрос субтитров пошёл через прокси с авторизацией');
+
+    // приоритет языков по умолчанию: оригинал → ru → en; автопереводы (ru-en) не пробуются
+    $r = $run([$yt, '--out', $tmp . '/v4.md'], $ytEnv + ['WRF_STUB_MODE' => 'urls']);
+    $body4 = (string)@file_get_contents($tmp . '/v4.md');
+    check($r['rc'] === 0 && ($r['report']['attempts'][0]['note'] ?? '') === 'subtitles=en via curl', 'subs order: оригинал (en, авто) взят сразу, заблокированная ru не тратила времени');
+    check(str_contains($body4, 'субтитры (en — оригинал, авто, curl)') && str_contains($body4, '## Транскрипт (en)') && substr_count($body4, 'Оригинал строка') === 1 && str_contains($body4, 'вторая строка'), 'subs order: формат vtt выбран из списка форматов, транскрипт без повторов, источник указан');
+    // явный порядок ru первым: ручная ru заблокирована (429) → следующая дорожка
+    $r = $run([$yt, '--out', $tmp . '/v4b.md', '--subs', 'ru,origin,en'], $ytEnv + ['WRF_STUB_MODE' => 'urls']);
+    check($r['rc'] === 0 && ($r['report']['attempts'][0]['note'] ?? '') === 'subtitles=en via curl; failed: ru:429', 'subs order: --subs ru,origin — ru 429 → оригинал, пометка объясняет');
+    $r = $run([$yt, '--subs', 'ru,,xx'], $ytEnv + ['WRF_STUB_MODE' => 'ok']);
+    check($r['rc'] === 1 && str_contains((string)($r['report']['error'] ?? ''), '--subs'), 'subs: неверный список языков — код 1, error');
+
+    // curl получает 429 на обе дорожки: без браузера — метаданные с честной пометкой
+    $r = $run([$yt, '--out', $tmp . '/v5.md', '--subs', 'ru,origin'], $ytEnv + ['WRF_STUB_MODE' => 'urls-blocked']);
+    check($r['rc'] === 0 && ($r['report']['method'] ?? '') === 'yt-dlp' && ($r['report']['attempts'][0]['note'] ?? '') === 'no subtitles: ru:429, en:429' && str_contains((string)@file_get_contents($tmp . '/v5.md'), 'субтитров нет (ru:429, en:429)'), 'subs blocked: без браузера — метаданные, пометка no subtitles с причинами');
+    // то же с браузером: curl 429 → chrome отдаёт DOM-обёртку с VTT → транскрипт получен
+    $vttDom = "<!DOCTYPE html><html><head><meta name=\"color-scheme\" content=\"light dark\"></head><body><pre>WEBVTT\n\n00:00:00.000 --> 00:00:02.000\nОригинал &lt;c&gt; строка&lt;/c&gt;\n\n00:00:02.000 --> 00:00:04.000\nОригинал строка\nвторая строка\n</pre></body></html>";
+    // PATH: фейковый chrome и фейковый yt-dlp впереди системных (системный yt-dlp затемнён)
+    $r = $run([$yt, '--out', $tmp . '/v6.md', '--subs', 'ru,origin', '--proxy', 'http://user:SECRET@' . $upAddr], array_merge($ytEnv, ['PATH' => fakeChromeDir($tmp, $vttDom) . ':' . pathWith($ytdlpBin), 'WRF_STUB_MODE' => 'urls-blocked']));
+    $body6 = (string)@file_get_contents($tmp . '/v6.md');
+    check($r['rc'] === 0 && ($r['report']['attempts'][0]['note'] ?? '') === 'subtitles=ru via chrome-proxy' && str_contains($body6, '## Транскрипт (ru)') && substr_count($body6, 'Оригинал строка') === 1 && str_contains($body6, 'субтитры (ru — перевод, ручные, chrome-proxy)'), 'subs via chrome: curl 429 → chrome через ретранслятор; DOM-обёртка распакована, повторы убраны');
+    stopFixtureProcess($upstream);
+    $upstream = null;
+    check(relayProcesses() === $baseline, 'subs via chrome: ретранслятор остановлен' . ($x = array_diff_key(relayProcesses(), $baseline) ? ' — остались: ' . json_encode($x) : ''));
+
     $r = $run([$yt, '--no-ytdlp'], ['PATH' => $ytdlpBin]);
     check($r['rc'] === 1 && $notes($r['report']) === 'yt-dlp==disabled by --no-ytdlp' && ($r['report']['diagnosis'] ?? '') === 'video', 'video: --no-ytdlp — пометка, diagnosis=video');
     $r = $run([$yt], ['PATH' => $nobin]);
     check($r['rc'] === 1 && $notes($r['report']) === 'yt-dlp==yt-dlp not available' && str_contains((string)($r['report']['hint'] ?? ''), 'yt-dlp') && ($r['report']['diagnosis'] ?? '') === 'video', 'video: без yt-dlp — подсказка установить, diagnosis=video');
-    $r = $run([$yt, '--proxy', 'http://user:SECRET@127.0.0.1:1'], ['PATH' => $ytdlpBin, 'WRF_STUB_LOG' => $stubLog, 'WRF_STUB_MODE' => 'fail']);
+    $r = $run([$yt, '--proxy', 'http://user:SECRET@127.0.0.1:1'], $ytEnv + ['WRF_STUB_MODE' => 'fail']);
     check($r['rc'] === 1 && str_starts_with((string)($r['report']['attempts'][0]['note'] ?? ''), 'yt-dlp: ERROR') && !str_contains((string)($r['report']['attempts'][0]['note'] ?? ''), 'SECRET') && !str_contains((string)($r['report']['attempts'][0]['note'] ?? ''), '127.0.0.1:1'), 'video: ошибка yt-dlp — в пометке, адрес прокси замаскирован');
-    $r = $run([$yt, '--out', $tmp . '/video2.md'], ['PATH' => pathWith($ytdlpBin), 'WRF_STUB_LOG' => $stubLog, 'WRF_STUB_MODE' => 'nosubs']);
-    check($r['rc'] === 0 && ($r['report']['attempts'][0]['note'] ?? '') === 'no subtitles' && str_contains((string)file_get_contents($tmp . '/video2.md'), 'только метаданные'), 'video: без субтитров — метаданные, пометка no subtitles');
-    $r = $run(['https://vk.com/video-1_2', '--out', $tmp . '/v3.md'], ['PATH' => pathWith($ytdlpBin), 'WRF_STUB_LOG' => $stubLog, 'WRF_STUB_MODE' => 'ok']);
+    $r = $run([$yt, '--out', $tmp . '/video2.md'], $ytEnv + ['WRF_STUB_MODE' => 'nosubs']);
+    check($r['rc'] === 0 && ($r['report']['attempts'][0]['note'] ?? '') === 'no subtitles' && str_contains((string)file_get_contents($tmp . '/video2.md'), 'только метаданные — субтитров нет — у ролика нет дорожек'), 'video: без дорожек — метаданные, пометка no subtitles');
+    $r = $run(['https://vk.com/video-1_2', '--out', $tmp . '/v3.md'], $ytEnv + ['WRF_STUB_MODE' => 'ok']);
     check($r['rc'] === 0 && ($r['report']['method'] ?? '') === 'yt-dlp', 'video: vk.com/video — тоже видео');
 
     // ---- Флаги не глотают следующий аргумент; --out по умолчанию в /tmp
