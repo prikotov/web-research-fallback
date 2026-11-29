@@ -4,8 +4,8 @@ description: "Доступ к сайтам, которые не открываю
 license: MIT
 package: https://github.com/prikotov/web-research-fallback
 version: 0.1.0
-updated: 2026-11-29 05:47 UTC
-hash: e1d1585501605d7e30e70f4b1ecd15dbb11922d15d211e02a69efd5550e6ee45
+updated: 2026-11-29 06:00 UTC
+hash: 8fe7cb32910a1da43437263cb5ef3493df191a867ebdbcf8a70e2554f10b7fa8
 ---
 
 # Web Research Fallback
@@ -46,11 +46,12 @@ php <skill-dir>/scripts/tool-conf.php --tool curl
 ```
 
 Результат шага: JSON `{ok, tool, path, proxy, error}`. `path` — файл с правами 0600:
-адрес прокси (если настроен), User-Agent и заголовки браузера. `proxy: false` — прокси
-не настроен: работай напрямую или попроси у пользователя конфиг
-`.web-research-fallback.config.json` (README, «Конфиг и секреты»). После работы: `rm <path>`.
+адрес прокси (если настроен), User-Agent и заголовки браузера. Сам секрет агенту не нужен:
+читает его только curl через `--config`. `proxy: false` — прокси не настроен: работай
+напрямую или попроси у пользователя конфиг `.web-research-fallback.config.json` (README,
+«Конфиг и секреты»). После работы: `rm <path>`.
 
-**Шаг 2: страница через curl**
+**Шаг 2: страница через curl.** `<path>` — значение `path` из ответа шага 1.
 
 ```bash
 # напрямую (пустой --proxy отменяет прокси из профиля)
