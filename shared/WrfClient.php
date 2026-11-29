@@ -3,7 +3,9 @@
 declare(strict_types=1);
 
 /**
- * WrfClient — общий клиент web-research-fallback (перебор способов доступа к недоступным сайтам).
+ * WrfClient — библиотека примитивов web-research-fallback: секреты (конфиг, прокси), curl для поиска,
+ * headless Chrome с ретранслятором, Playwright, разбор субтитров, конфиги для сторонних инструментов.
+ * Решения «что пробовать дальше» здесь нет — они в SKILL.md для агента.
  *
  * PHP 8.4+, ext-curl, без composer-зависимостей. Общий код — в shared/, скрипты — в scripts/.
  * Секреты: только конфиг проекта (.web-research-fallback.config.json) или рантайм-env
@@ -38,8 +40,6 @@ final class WrfClient
     public const ENV_PROXY = 'WEB_RESEARCH_FALLBACK_PROXY';
     /** Явный путь к конфигу (поверх поиска). */
     public const ENV_CONFIG = 'WEB_RESEARCH_FALLBACK_CONFIG';
-    /** Официальная страница установки сертификатов НУЦ Минцифры (Госуслуги — портал Минцифры). */
-    public const RU_CA_INSTALL_URL = 'https://www.gosuslugi.ru/crt';
     private const CHALLENGE_MARKERS = ['just a moment', 'client challenge', 'checking your browser', 'enable javascript and cookies', 'access denied', 'enablejs', 'js-challenge-loader', 'servicepipe.tech'];
     /** Пометки попытки, после которых страница считается отданной только браузеру. */
     public const JS_NOTES = ['challenge', 'js-shell', 'empty body'];
@@ -171,13 +171,6 @@ final class WrfClient
             'pass' => $pass,
             'has_creds' => isset($u['user']) || isset($u['pass']),
         ];
-    }
-
-    /** Адрес прокси без учётных данных — для браузеров и отчётов: scheme://host[:port]. */
-    public static function proxyWithoutCreds(string $proxy): string
-    {
-        $p = self::proxyParts($proxy);
-        return $p === null ? $proxy : $p['scheme'] . '://' . $p['host'] . ':' . $p['port'];
     }
 
     /* ---------- Ретранслятор прокси ---------- */
@@ -371,80 +364,6 @@ final class WrfClient
         return strlen($body) < 5000 && (bool)preg_match('~<div id="(root|app|__next)"~', $body);
     }
 
-    /** Классы отказа, при которых сайт ответил по HTTP (маршрут до него работает). */
-    public const HTTP_CLASSES = ['js', 'forbidden', 'rate', 'auth', 'gone', 'server', 'client', 'other'];
-    /** Классы отказа, при которых следующие способы — смена IP и/или браузер. */
-    public const BROWSER_CLASSES = ['js', 'forbidden', 'rate', 'client', 'curl_error'];
-
-    /**
-     * Диагноз попытки — чем именно сайт отказал. Определяет следующий способ, а не номер в списке.
-     *   network    — маршрут не работает (DNS/connect/timeout): лечит смена маршрута — прокси;
-     *   tls        — сертификату не доверяем: доверие локальное, прокси не лечит; остаётся http-вариант;
-     *   curl_error — соединение есть, curl споткнулся (HTTP/2, обрыв): повтор с браузерными заголовками;
-     *   js         — JS-заглушка (challenge / js-shell / пустое тело): нужен браузер;
-     *   forbidden  — 403 (WAF, гео): смена IP и браузер;   rate — 429: смена IP;
-     *   client     — прочие 4xx (400, 405, 451…): браузер, смена IP;   auth — 401: браузеры не помогают;
-     *   gone       — 404/410, server — 5xx: только архив;   browser_error — браузер не отдал DOM.
-     */
-    public static function diagnose(array $attempt): string
-    {
-        $note = (string)($attempt['note'] ?? '');
-        $status = (int)($attempt['status'] ?? 0);
-        if (preg_match('~^curl errno (\d+)$~', $note, $m)) {
-            if (self::isTlsError($note)) {
-                return 'tls';
-            }
-            return in_array((int)$m[1], [6, 7, 28], true) ? 'network' : 'curl_error';
-        }
-        if (in_array($note, self::JS_NOTES, true)) {
-            return 'js';
-        }
-        if ($status === 403) {
-            return 'forbidden';
-        }
-        if ($status === 429) {
-            return 'rate';
-        }
-        if ($status === 401) {
-            return 'auth';
-        }
-        if (in_array($status, [404, 410], true)) {
-            return 'gone';
-        }
-        if ($status >= 500) {
-            return 'server';
-        }
-        if ($status >= 400) {
-            return 'client';
-        }
-        if ($status === 0) {
-            return 'browser_error';
-        }
-        return 'other';
-    }
-
-    /**
-     * План браузерных способов: для каждого инструмента — напрямую, затем через прокси;
-     * только по маршрутам, которые дошли до сайта. Порядок: chrome → chrome-proxy → playwright → playwright-proxy.
-     * @return list<array{0:string,1:bool}> [инструмент, через прокси]
-     */
-    public static function browserPlan(bool $directOk, bool $proxyOk, bool $chrome, bool $playwright): array
-    {
-        $plan = [];
-        foreach (['chrome', 'playwright'] as $tool) {
-            if (!($tool === 'chrome' ? $chrome : $playwright)) {
-                continue;
-            }
-            if ($directOk) {
-                $plan[] = [$tool, false];
-            }
-            if ($proxyOk) {
-                $plan[] = [$tool, true];
-            }
-        }
-        return $plan;
-    }
-
     /** Пометка попытки по телу и статусу: challenge / js-shell / empty body / note curl. */
     public static function attemptNote(array $r): string
     {
@@ -464,33 +383,6 @@ final class WrfClient
     public static function isConfigMissing(string $note): bool
     {
         return (bool)preg_match('~^no [a-z_]+ in config$~', $note);
-    }
-
-    /** Смена схемы http/https: legacy-сайты только по http или битый TLS.
-     *  www-вариант не нужен: CURLOPT_FOLLOWLOCATION сам следует редиректам www. */
-    public static function urlVariants(string $url): array
-    {
-        if (!preg_match('~^(https?)://(.*)$~', $url, $m)) {
-            return [];
-        }
-        [, $scheme, $rest] = $m;
-        $other = $scheme === 'https' ? 'http' : 'https';
-        return ["$other://{$rest}"];
-    }
-
-    /** Сетевая ошибка (DNS/connect/timeout): типична для исходящих блокировок из РФ;
-     *  вариации UA/схемы на том же способе бессмысленны — сразу прокси. */
-    public static function isNetworkError(string $note): bool
-    {
-        return (bool)preg_match('/curl errno (6|7|28)\b/', $note);
-    }
-
-    /** TLS-отказ (errno 60 и род.): российские сайты на сертификатах НУЦ Минцифры,
-     *  которых нет в дефолтном trust store. Лечится системной установкой сертификатов,
-     *  а не прокси: доверие к сертификату проверяется локально. */
-    public static function isTlsError(string $note): bool
-    {
-        return (bool)preg_match('/curl errno (35|51|58|60|77|80|82|83|90|91)\b/', $note);
     }
 
     /* ---------- Headless Chrome ---------- */
@@ -535,21 +427,6 @@ final class WrfClient
     }
 
     /* ---------- Wayback ---------- */
-
-    /** Ближайший снапшот Wayback (API обычно доступен напрямую). */
-    public static function waybackSnapshot(string $url): ?string
-    {
-        $r = self::fetch('https://archive.org/wayback/available?url=' . rawurlencode($url));
-        return $r['status'] === 200 ? self::parseWaybackAvailable($r['body']) : null;
-    }
-
-    /** URL ближайшего снапшота из ответа archive.org/wayback/available; null — снапшота нет. */
-    public static function parseWaybackAvailable(string $json): ?string
-    {
-        $d = json_decode($json, true);
-        $snap = is_array($d) ? ($d['archived_snapshots']['closest'] ?? null) : null;
-        return is_array($snap) && !empty($snap['available']) && is_string($snap['url'] ?? null) ? $snap['url'] : null;
-    }
 
     /* ---------- Поисковые движки: сеть ---------- */
 
@@ -745,59 +622,6 @@ final class WrfClient
 
     /* ---------- Сервисы, отдающие тело ---------- */
 
-    /** Tavily extract: тело страницы через их рендер; нужен ключ, из РФ — прокси. */
-    public static function tavilyExtract(string $url, ?string $proxy = null): ?array
-    {
-        $key = self::configKey('tavily_api_key');
-        if ($key === null) {
-            return null;
-        }
-        $r = self::fetch('https://api.tavily.com/extract', $proxy, self::UA, 40, json_encode(['urls' => [$url]]), ['Content-Type' => 'application/json', 'Authorization' => 'Bearer ' . $key]);
-        if ($r['status'] !== 200) {
-            return null;
-        }
-        $raw = self::parseTavilyExtract($r['body']);
-        return $raw === null ? null : ['body' => $raw, 'status' => 200];
-    }
-
-    /** raw_content первой ссылки из ответа api.tavily.com/extract; null — тела нет (или короче 500 байт). */
-    public static function parseTavilyExtract(string $json): ?string
-    {
-        $d = json_decode($json, true);
-        $raw = is_array($d) ? ($d['results'][0]['raw_content'] ?? null) : null;
-        return is_string($raw) && strlen($raw) >= 500 ? $raw : null;
-    }
-
-    /** Jina r.jina.ai: reader, рендерит JS и отдаёт markdown; из РФ только прокси. */
-    public static function jinaReader(string $url, ?string $proxy = null): array
-    {
-        if ($proxy === null) {
-            return ['body' => '', 'status' => 0, 'note' => 'jina requires proxy (451 from RU)'];
-        }
-        $h = ['Accept' => 'application/json'];
-        $key = self::configKey('jina_api_key');
-        if ($key !== null) {
-            $h['Authorization'] = 'Bearer ' . $key;
-        }
-        $r = self::fetch('https://r.jina.ai/' . $url, $proxy, self::UA, 45, null, $h);
-        if ($r['status'] !== 200) {
-            return ['body' => '', 'status' => $r['status'], 'note' => $r['note']];
-        }
-        $md = self::parseJinaReader($r['body']);
-        return ['body' => $md, 'status' => 200, 'note' => $md === '' ? 'empty reader content' : ''];
-    }
-
-    /** markdown статьи из ответа r.jina.ai (data.content или data.markdown); '' — пусто. */
-    public static function parseJinaReader(string $json): string
-    {
-        $d = json_decode($json, true);
-        if (!is_array($d)) {
-            return '';
-        }
-        $data = is_array($d['data'] ?? null) ? $d['data'] : [];
-        return (string)($data['content'] ?? $data['markdown'] ?? '');
-    }
-
     /* ---------- Playwright ---------- */
 
     public const ENV_PLAYWRIGHT_MODULES = 'WEB_RESEARCH_FALLBACK_PLAYWRIGHT_MODULES';
@@ -848,7 +672,7 @@ final class WrfClient
      * первый успешный. Прокси (с учётными данными или без) передаётся через env.
      * @return array{body:string,status:int,note:string,url:string,engine:?string}
      */
-    public static function playwrightRender(string $url, ?string $proxy, int $timeout, string $out): array
+    public static function playwrightRender(string $url, ?string $proxy, int $timeout, string $out, array $engines = []): array
     {
         $node = self::nodeBin();
         $modules = self::playwrightModules();
@@ -862,7 +686,8 @@ final class WrfClient
             $env['WRF_PROXY'] = $proxy;
         }
         $script = dirname(__DIR__) . '/scripts/playwright-render.cjs';
-        $cmd = escapeshellarg($node) . ' ' . escapeshellarg($script) . ' ' . escapeshellarg($url) . ' --out ' . escapeshellarg($out) . ' --timeout ' . (int)$timeout;
+        $cmd = escapeshellarg($node) . ' ' . escapeshellarg($script) . ' ' . escapeshellarg($url) . ' --out ' . escapeshellarg($out) . ' --timeout ' . (int)$timeout
+            . ($engines !== [] ? ' --engines ' . escapeshellarg(implode(',', $engines)) : '');
         $spec = [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']];
         $proc = proc_open($cmd, $spec, $pipes, null, $env);
         if (!is_resource($proc)) {
@@ -1001,36 +826,72 @@ final class WrfClient
         return (bool)preg_match('~^\s*WEBVTT~', $body);
     }
 
+    public const TOOLS = ['ytdlp', 'curl', 'curl-plain', 'jina', 'tavily'];
+
     /**
-     * Конфиг-файл с адресом прокси для стороннего инструмента (yt-dlp, curl): секрет остаётся
-     * в файле с правами 0600, агент получает только путь. Вызывающий удаляет файл после использования.
-     * @return array{ok:bool,path:?string,error:?string}
+     * Конфиг-файл для стороннего инструмента (curl, yt-dlp): адрес прокси с паролем, а для curl —
+     * ещё User-Agent и заголовки браузера (профиль, который вручную легко забыть). Секрет остаётся
+     * в файле с правами 0600, агент получает только путь и удаляет файл после использования.
+     *
+     *   ytdlp      — «--proxy URL»; требует прокси
+     *   curl       — proxy (если настроен) + профиль браузера; работает и без прокси (proxy: false)
+     *   curl-plain — только proxy; требует прокси
+     *   jina       — как curl + Accept: application/json (+ Authorization: Bearer при ключе jina_api_key)
+     *   tavily     — curl-plain + Authorization: Bearer <tavily_api_key>; требует ключ
+     *
+     * @return array{ok:bool,path:?string,proxy:bool,error:?string}
      */
     public static function toolConfig(string $tool, ?string $proxy = null): array
     {
         $proxy ??= self::loadProxy();
-        if ($proxy === null) {
-            return ['ok' => false, 'path' => null, 'error' => 'no proxy: set proxy in .web-research-fallback.config.json or --proxy'];
+        $hasProxy = $proxy !== null;
+        if ($hasProxy && self::proxyParts($proxy) === null) {
+            return ['ok' => false, 'path' => null, 'proxy' => false, 'error' => 'proxy is not an http/https/socks5 URL'];
         }
-        if (self::proxyParts($proxy) === null) {
-            return ['ok' => false, 'path' => null, 'error' => 'proxy is not an http/https/socks5 URL'];
+        if (!in_array($tool, self::TOOLS, true)) {
+            return ['ok' => false, 'path' => null, 'proxy' => $hasProxy, 'error' => 'unknown tool: expected ' . implode('|', self::TOOLS)];
         }
-        $clean = str_replace(["\r", "\n", '"'], '', $proxy);
-        $content = match ($tool) {
-            'ytdlp' => "--proxy {$clean}\n",
-            'curl' => "proxy = \"{$clean}\"\n",
-            default => null,
-        };
-        if ($content === null) {
-            return ['ok' => false, 'path' => null, 'error' => 'unknown tool: expected ytdlp or curl'];
+        if (($tool === 'ytdlp' || $tool === 'curl-plain' || $tool === 'tavily') && !$hasProxy) {
+            return ['ok' => false, 'path' => null, 'proxy' => false, 'error' => 'no proxy: set proxy in .web-research-fallback.config.json or WEB_RESEARCH_FALLBACK_PROXY'];
+        }
+        $clean = static fn (string $v): string => addcslashes(str_replace(["\r", "\n"], '', $v), "\\\"");
+        $lines = [];
+        if ($tool === 'ytdlp') {
+            $lines[] = '--proxy ' . str_replace(["\r", "\n"], '', (string)$proxy);
+        } else {
+            if ($hasProxy) {
+                $lines[] = 'proxy = "' . $clean((string)$proxy) . '"';
+            }
+            if ($tool === 'curl' || $tool === 'jina') {
+                $lines[] = 'user-agent = "' . $clean(self::UA_BROWSER) . '"';
+                $lines[] = 'connect-timeout = 15';
+                foreach (self::BROWSER_HEADERS as $k => $v) {
+                    $lines[] = 'header = "' . $clean($k . ': ' . $v) . '"';
+                }
+            }
+            if ($tool === 'jina') {
+                $lines[] = 'header = "Accept: application/json"';
+                $key = self::configKey('jina_api_key');
+                if ($key !== null) {
+                    $lines[] = 'header = "Authorization: Bearer ' . $clean($key) . '"';
+                }
+            }
+            if ($tool === 'tavily') {
+                $key = self::configKey('tavily_api_key');
+                if ($key === null) {
+                    return ['ok' => false, 'path' => null, 'proxy' => $hasProxy, 'error' => 'no tavily_api_key in config'];
+                }
+                $lines[] = 'header = "Authorization: Bearer ' . $clean($key) . '"';
+                $lines[] = 'header = "Content-Type: application/json"';
+            }
         }
         $dir = sys_get_temp_dir();
-        $path = $dir . '/wrf_' . $tool . '_' . bin2hex(random_bytes(4)) . '.conf';
-        if (@file_put_contents($path, $content) === false) {
-            return ['ok' => false, 'path' => null, 'error' => 'cannot write config'];
+        $path = $dir . '/wrf_' . str_replace('-', '_', $tool) . '_' . bin2hex(random_bytes(4)) . '.conf';
+        if (@file_put_contents($path, implode("\n", $lines) . "\n") === false) {
+            return ['ok' => false, 'path' => null, 'proxy' => $hasProxy, 'error' => 'cannot write config'];
         }
         chmod($path, 0600);
-        return ['ok' => true, 'path' => $path, 'error' => null];
+        return ['ok' => true, 'path' => $path, 'proxy' => $hasProxy, 'error' => null];
     }
 
     /* ---------- CLI ---------- */

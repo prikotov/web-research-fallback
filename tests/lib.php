@@ -26,7 +26,7 @@ function lintOk(string $file): bool
 
 /**
  * Окружение теста, изолированное от конфига пользователя: конфиг задан явным
- * несуществующим путём, прокси из env сброшен.
+ * несуществующим путём, прокси из env сброшен, playwright-модуль «не найден».
  * @return array<string,string>
  */
 function isolatedEnv(string $tmp): array

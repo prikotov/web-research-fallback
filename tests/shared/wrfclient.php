@@ -31,23 +31,10 @@ try {
     check(WrfClient::attemptNote(['body' => '', 'status' => 200, 'note' => '']) === 'empty body', 'attemptNote: пустое тело при 200');
     check(WrfClient::attemptNote(['body' => '', 'status' => 403, 'note' => '']) === '', 'attemptNote: 403 — пустая пометка');
     check(WrfClient::attemptNote(['body' => '', 'status' => 0, 'note' => 'curl errno 7']) === 'curl errno 7', 'attemptNote: errno curl');
-    check(WrfClient::isNetworkError('curl errno 7'), 'network: errno 7');
-    check(WrfClient::isNetworkError('curl errno 28'), 'network: errno 28');
-    check(!WrfClient::isNetworkError('curl errno 60'), 'network: TLS не сетевая');
-    check(!WrfClient::isNetworkError('403'), 'network: HTTP не сетевая');
-    check(WrfClient::isTlsError('curl errno 60'), 'tls: errno 60');
-    check(WrfClient::isTlsError('curl errno 77'), 'tls: errno 77');
-    check(WrfClient::isTlsError('curl errno 35'), 'tls: errno 35 (https к порту без TLS)');
-    check(!WrfClient::isTlsError('curl errno 28'), 'tls: timeout не TLS');
 
     check(WrfClient::isConfigMissing('no tavily_api_key in config') && WrfClient::isConfigMissing('no jina_api_key in config'), 'configMissing: отказ по ключу');
     check(!WrfClient::isConfigMissing('jina requires proxy (451 from RU)') && !WrfClient::isConfigMissing('') && !WrfClient::isConfigMissing('curl errno 7'), 'configMissing: другие причины — false');
     check(WrfClient::ENGINES === ['tavily', 'brave', 'jina', 'ddg', 'bing'], 'engines: порядок auto — ddg раньше bing (2026-11-28)');
-
-    // ---- Вариации URL: только смена схемы, www не трогаем
-    check(WrfClient::urlVariants('https://x.ru/a') === ['http://x.ru/a'], 'variants: https→http');
-    check(WrfClient::urlVariants('http://x.ru/a') === ['https://x.ru/a'], 'variants: http→https');
-    check(WrfClient::urlVariants('ftp://x.ru/a') === [], 'variants: не http(s) — пусто');
 
     // ---- Конфиг: имя, поиск и кэш
     putenv('WEB_RESEARCH_FALLBACK_CONFIG=');
@@ -159,18 +146,6 @@ try {
     check($jina === [['title' => 'T', 'url' => 'https://a.example/1', 'snippet' => 'D']], 'jina: data[].title/url/description, limit');
     check(WrfClient::parseBrave('not json') === [] && WrfClient::parseTavily('[]') === [] && WrfClient::parseJina('{"data":{}}', 5) === [], 'json-парсеры: мусор и пусто — []');
 
-    // ---- Wayback availability и reader-сервисы
-    check(WrfClient::parseWaybackAvailable('{"archived_snapshots":{"closest":{"status":"200","available":true,"url":"http://web.archive.org/web/20261128011252/https://example.com/"}}}') === 'http://web.archive.org/web/20261128011252/https://example.com/', 'wayback: url ближайшего снапшота');
-    check(WrfClient::parseWaybackAvailable('{"archived_snapshots":{}}') === null, 'wayback: нет снапшота — null');
-    check(WrfClient::parseWaybackAvailable('{"archived_snapshots":{"closest":{"available":false,"url":"http://x"}}}') === null, 'wayback: available=false — null');
-    $long = str_repeat('a', 500);
-    check(WrfClient::parseTavilyExtract('{"results":[{"raw_content":"' . $long . '"}]}') === $long, 'tavily extract: raw_content ≥ 500 байт');
-    check(WrfClient::parseTavilyExtract('{"results":[{"raw_content":"short"}]}') === null, 'tavily extract: короче 500 — null');
-    check(WrfClient::parseTavilyExtract('{"failed_results":[{"error":"x"}]}') === null, 'tavily extract: нет results — null');
-    check(WrfClient::parseJinaReader('{"data":{"content":"# T","markdown":"# M"}}') === '# T', 'jina reader: data.content');
-    check(WrfClient::parseJinaReader('{"data":{"markdown":"# M"}}') === '# M', 'jina reader: data.markdown');
-    check(WrfClient::parseJinaReader('{"data":{}}') === '' && WrfClient::parseJinaReader('nope') === '', 'jina reader: пусто — ""');
-
     // ---- argv и intOpt
     check(WrfClient::argv(['s', 'a', 'b']) === [['a', 'b'], []], 'argv: позиционные');
     check(WrfClient::argv(['s', 'a', '--timeout', '5', '--no-wayback']) === [['a'], ['timeout' => '5', 'no-wayback' => true]], 'argv: key value и флаг в конце');
@@ -189,7 +164,6 @@ try {
     check((WrfClient::proxyParts('http://proxy.example')['port'] ?? 0) === 80 && (WrfClient::proxyParts('https://proxy.example')['port'] ?? 0) === 443 && (WrfClient::proxyParts('socks5://proxy.example')['port'] ?? 0) === 1080, 'proxyParts: порты по умолчанию');
     check((WrfClient::proxyParts('socks5h://127.0.0.1:1080')['scheme'] ?? '') === 'socks5' && (WrfClient::proxyParts('http://127.0.0.1:3128')['has_creds'] ?? true) === false, 'proxyParts: socks5h → socks5; без пароля has_creds=false');
     check(WrfClient::proxyParts('ftp://x') === null && WrfClient::proxyParts('not a url') === null && WrfClient::proxyParts('http://') === null, 'proxyParts: чужая схема и мусор — null');
-    check(WrfClient::proxyWithoutCreds('https://u:SECRET@h.example:1') === 'https://h.example:1', 'proxyWithoutCreds: пароль убран');
 
     // ---- Playwright: где искать модуль
     putenv('WEB_RESEARCH_FALLBACK_PLAYWRIGHT_MODULES=' . $tmp . '/nope');
@@ -222,55 +196,40 @@ try {
     putenv('PATH=' . $path0);
     check(WrfClient::relayAvailable() === function_exists('pcntl_fork'), 'relayAvailable: зависит от pcntl');
 
-    // ---- Диагноз попытки: тип отказа определяет следующий способ
-    $d = static fn (int $status, string $note): string => WrfClient::diagnose(['status' => $status, 'note' => $note]);
-    check($d(0, 'curl errno 7') === 'network' && $d(0, 'curl errno 28') === 'network' && $d(0, 'curl errno 6') === 'network', 'diagnose: DNS/connect/timeout → network');
-    check($d(0, 'curl errno 60') === 'tls' && $d(0, 'curl errno 35') === 'tls', 'diagnose: TLS → tls');
-    check($d(0, 'curl errno 56') === 'curl_error' && $d(0, 'curl errno 16') === 'curl_error', 'diagnose: HTTP/2 и обрыв → curl_error');
-    check($d(200, 'challenge') === 'js' && $d(200, 'js-shell') === 'js' && $d(200, 'empty body') === 'js', 'diagnose: JS-заглушки → js');
-    check($d(403, '') === 'forbidden' && $d(429, '') === 'rate' && $d(401, '') === 'auth' && $d(451, '') === 'client', 'diagnose: 403 / 429 / 401 / прочие 4xx');
-    check($d(404, '') === 'gone' && $d(410, '') === 'gone' && $d(503, '') === 'server', 'diagnose: 404/410 → gone, 5xx → server');
-    check($d(0, 'chrome exit 1') === 'browser_error' && $d(0, '') === 'browser_error', 'diagnose: браузер не отдал DOM → browser_error');
-    check(in_array('js', WrfClient::HTTP_CLASSES, true) && !in_array('network', WrfClient::HTTP_CLASSES, true) && in_array('forbidden', WrfClient::BROWSER_CLASSES, true) && !in_array('gone', WrfClient::BROWSER_CLASSES, true), 'diagnose: классы HTTP и браузерные');
-
-    // ---- План браузерных способов: только по маршрутам, дошедшим до сайта
-    check(WrfClient::browserPlan(true, true, true, true) === [['chrome', false], ['chrome', true], ['playwright', false], ['playwright', true]], 'browserPlan: оба маршрута — chrome, chrome-proxy, playwright, playwright-proxy');
-    check(WrfClient::browserPlan(true, false, true, true) === [['chrome', false], ['playwright', false]], 'browserPlan: прокси мёртв — только напрямую');
-    check(WrfClient::browserPlan(false, true, true, true) === [['chrome', true], ['playwright', true]], 'browserPlan: direct заблокирован — только через прокси');
-    check(WrfClient::browserPlan(true, true, false, true) === [['playwright', false], ['playwright', true]], 'browserPlan: chrome отключён (--no-chrome или нет бинарника)');
-    check(WrfClient::browserPlan(true, true, true, false) === [['chrome', false], ['chrome', true]], 'browserPlan: playwright отключён');
-    check(WrfClient::browserPlan(false, false, true, true) === [], 'browserPlan: сайт недостижим — браузеры не запускаются');
-
-    // ---- toolConfig: конфиг с прокси для стороннего инструмента — секрет в файле 0600, наружу только путь
+    // ---- toolConfig: конфиг для стороннего инструмента — секрет в файле 0600, наружу только путь
     putenv('WEB_RESEARCH_FALLBACK_CONFIG=' . $proj . '/' . WrfClient::CONFIG_NAME);
-    file_put_contents($proj . '/' . WrfClient::CONFIG_NAME, '{"proxy":"http://u:SECRET@p.example:3128"}');
+    file_put_contents($proj . '/' . WrfClient::CONFIG_NAME, '{"proxy":"http://u:SECRET@p.example:3128","jina_api_key":"JKEY"}');
     WrfClient::flushConfigCache();
+    $before = glob(sys_get_temp_dir() . '/wrf_*.conf') ?: [];
     $tc = WrfClient::toolConfig('ytdlp');
-    check($tc['ok'] && is_string($tc['path']) && is_file($tc['path']) && (fileperms($tc['path']) & 0777) === 0600 && file_get_contents($tc['path']) === "--proxy http://u:SECRET@p.example:3128\n" && !str_contains(json_encode($tc), 'SECRET'), 'toolConfig ytdlp: файл 0600 с --proxy, в отчёте только путь');
+    check($tc['ok'] && is_string($tc['path']) && is_file($tc['path']) && (fileperms($tc['path']) & 0777) === 0600 && file_get_contents($tc['path']) === "--proxy http://u:SECRET@p.example:3128\n" && $tc['proxy'] === true && !str_contains(json_encode($tc), 'SECRET'), 'toolConfig ytdlp: файл 0600 с --proxy, proxy:true, в отчёте только путь');
     @unlink((string)$tc['path']);
     $tc = WrfClient::toolConfig('curl');
-    check($tc['ok'] && file_get_contents((string)$tc['path']) === "proxy = \"http://u:SECRET@p.example:3128\"\n", 'toolConfig curl: proxy = "URL"');
+    $c = (string)file_get_contents((string)$tc['path']);
+    check(str_starts_with($c, "proxy = \"http://u:SECRET@p.example:3128\"\n") && str_contains($c, 'user-agent = "' . WrfClient::UA_BROWSER . '"') && substr_count($c, 'header = "') === count(WrfClient::BROWSER_HEADERS) && str_contains($c, 'connect-timeout = 15'), 'toolConfig curl: proxy + UA + браузерные заголовки + connect-timeout');
+    @unlink((string)$tc['path']);
+    $tc = WrfClient::toolConfig('curl-plain');
+    check(file_get_contents((string)$tc['path']) === "proxy = \"http://u:SECRET@p.example:3128\"\n", 'toolConfig curl-plain: только proxy');
+    @unlink((string)$tc['path']);
+    $tc = WrfClient::toolConfig('jina');
+    $c = (string)file_get_contents((string)$tc['path']);
+    check(str_contains($c, 'header = "Accept: application/json"') && str_contains($c, 'header = "Authorization: Bearer JKEY"') && str_contains($c, 'user-agent'), 'toolConfig jina: профиль curl + Accept json + ключ из конфига');
     @unlink((string)$tc['path']);
     check(WrfClient::toolConfig('git')['ok'] === false && str_contains((string)WrfClient::toolConfig('git')['error'], 'unknown tool'), 'toolConfig: неизвестный инструмент — ошибка');
+    check(WrfClient::toolConfig('tavily')['ok'] === false && str_contains((string)WrfClient::toolConfig('tavily')['error'], 'no tavily_api_key'), 'toolConfig tavily: без ключа — ошибка');
     file_put_contents($proj . '/' . WrfClient::CONFIG_NAME, '{}');
     WrfClient::flushConfigCache();
-    check(WrfClient::toolConfig('ytdlp')['ok'] === false && WrfClient::toolConfig('ytdlp', 'http://x:1')['ok'] === true, 'toolConfig: без прокси — ошибка; явный --proxy работает');
-    foreach (glob(sys_get_temp_dir() . '/wrf_ytdlp_*.conf') ?: [] as $f) {
-        @unlink($f);
+    $tc = WrfClient::toolConfig('curl');
+    check($tc['ok'] && $tc['proxy'] === false && !str_contains((string)file_get_contents((string)$tc['path']), 'proxy =') && str_contains((string)file_get_contents((string)$tc['path']), 'user-agent'), 'toolConfig curl без прокси: профиль без proxy, proxy:false');
+    @unlink((string)$tc['path']);
+    check(WrfClient::toolConfig('ytdlp')['ok'] === false && WrfClient::toolConfig('curl-plain')['ok'] === false, 'toolConfig: ytdlp и curl-plain без прокси — ошибка');
+    check(WrfClient::toolConfig('ytdlp', 'http://x:1')['ok'] === true && WrfClient::toolConfig('ytdlp', 'ftp://x')['ok'] === false, 'toolConfig: явный --proxy работает, чужая схема — ошибка');
+    foreach (glob(sys_get_temp_dir() . '/wrf_*.conf') ?: [] as $f) {
+        if (!in_array($f, $before, true)) {
+            @unlink($f);
+        }
     }
-    file_put_contents($proj . '/' . WrfClient::CONFIG_NAME, '{}');
-    WrfClient::flushConfigCache();
     putenv('WEB_RESEARCH_FALLBACK_CONFIG=' . $tmp . '/none-' . getmypid());
-    $masked = WrfClient::maskProxy('ERROR: proxy https://u:SECRET@ph.example:8443 failed; also ph.example:8443 and http://x:SECRET@ph.example:8443/y', 'https://u:SECRET@ph.example:8443');
-    check(!str_contains($masked, 'SECRET') && !str_contains($masked, 'ph.example') && str_contains($masked, '[proxy]'), 'maskProxy: адрес прокси и чужие user:pass@ замаскированы');
-    $domWrapper = "<!DOCTYPE html><html><head><meta name=\"color-scheme\" content=\"light dark\"></head><body><pre>WEBVTT\n\n00:00:00.000 --> 00:00:02.000\nA &amp; B\n</pre></body></html>";
-    check(WrfClient::textFromDom($domWrapper) === "WEBVTT\n\n00:00:00.000 --> 00:00:02.000\nA & B\n", 'textFromDom: DOM-обёртка браузера → текст, сущности декодированы');
-    check(WrfClient::textFromDom("WEBVTT\nplain") === "WEBVTT\nplain", 'textFromDom: не обёртка — как есть');
-    check(WrfClient::isSubtitleBody("\xEF\xBB\xBFWEBVTT\n", 'vtt') && WrfClient::isSubtitleBody('{"events":[]}', 'json3'), 'isSubtitleBody: VTT с BOM и json3');
-    check(!WrfClient::isSubtitleBody('<html><head><title>Sorry...</title></head><body></body></html>', 'vtt') && !WrfClient::isSubtitleBody('{"error":1}', 'json3') && !WrfClient::isSubtitleBody('', 'vtt'), 'isSubtitleBody: страница «Sorry…», json без events, пусто — false');
-    $masked2 = WrfClient::maskProxy('ERROR: [generic] dp-home:WeiX0eiVie0@www1.example.org: Unsupported proxy URL', 'https://dp-home:WeiX0eiVie0@www1.example.org:8443');
-    check(!str_contains($masked2, 'WeiX0eiVie0') && !str_contains($masked2, 'dp-home') && !str_contains($masked2, 'www1.example.org'), 'maskProxy: user:pass@host без схемы и отдельные логин/пароль/хост');
-    check(WrfClient::maskProxy('plain', null) === 'plain', 'maskProxy: без прокси текст не меняется');
 
     // ---- fetch на localhost
     $server = startFixtureServer();
