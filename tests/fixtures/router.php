@@ -28,6 +28,10 @@ switch ($p) {
             $send(200, '<html><body><h1>Статья для браузера</h1></body></html>');
         }
         break;
+    case '/forbid403':
+        // WAF режет всех: 403 независимо от UA — браузер может пройти
+        $send(403, '<html><body><h1>403 Forbidden</h1></body></html>');
+        break;
     case '/challenge':
         $send(200, '<html><head><title>Just a moment...</title></head><body>Checking your browser before accessing the site.</body></html>');
         break;

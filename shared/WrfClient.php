@@ -8,7 +8,8 @@ declare(strict_types=1);
  * PHP 8.4+, ext-curl, без composer-зависимостей. Общий код — в shared/, скрипты — в scripts/.
  * Секреты: только конфиг проекта (.web-research-fallback.config.json) или рантайм-env
  * (WEB_RESEARCH_FALLBACK_PROXY, WEB_RESEARCH_FALLBACK_CONFIG); в stdout, логи и отчёты
- * значения прокси и ключей не выводятся.
+ * значения прокси и ключей не выводятся. В дочерние процессы (ретранслятор, Playwright)
+ * адрес прокси с паролем передаётся через env, не через аргументы.
  */
 final class WrfClient
 {
@@ -140,6 +141,99 @@ final class WrfClient
         $v = self::config()['proxy'] ?? '';
         $v = is_string($v) ? trim(trim($v), "\"'") : '';
         return $v !== '' ? $v : null;
+    }
+
+    /**
+     * Разбор адреса прокси на части; null — не http/https/socks5(h)://host[:port].
+     * @return array{scheme:string,host:string,port:int,user:string,pass:string,has_creds:bool}|null
+     */
+    public static function proxyParts(string $proxy): ?array
+    {
+        $u = parse_url(trim($proxy));
+        if (!is_array($u) || empty($u['scheme']) || empty($u['host']) || !is_string($u['host'])) {
+            return null;
+        }
+        $scheme = strtolower((string)$u['scheme']);
+        if ($scheme === 'socks5h') {
+            $scheme = 'socks5';
+        }
+        if (!in_array($scheme, ['http', 'https', 'socks5'], true)) {
+            return null;
+        }
+        $default = ['https' => 443, 'socks5' => 1080, 'http' => 80][$scheme];
+        $user = rawurldecode((string)($u['user'] ?? ''));
+        $pass = rawurldecode((string)($u['pass'] ?? ''));
+        return [
+            'scheme' => $scheme,
+            'host' => $u['host'],
+            'port' => (int)($u['port'] ?? $default),
+            'user' => $user,
+            'pass' => $pass,
+            'has_creds' => isset($u['user']) || isset($u['pass']),
+        ];
+    }
+
+    /** Адрес прокси без учётных данных — для браузеров и отчётов: scheme://host[:port]. */
+    public static function proxyWithoutCreds(string $proxy): string
+    {
+        $p = self::proxyParts($proxy);
+        return $p === null ? $proxy : $p['scheme'] . '://' . $p['host'] . ':' . $p['port'];
+    }
+
+    /* ---------- Ретранслятор прокси ---------- */
+
+    /** Доступен ли способ chrome-proxy: pcntl (ветки) и скрипт ретранслятора. */
+    public static function relayAvailable(): bool
+    {
+        if (!is_file(__DIR__ . '/WrfRelay.php') || !is_file(dirname(__DIR__) . '/scripts/relay.php')) {
+            return false;
+        }
+        require_once __DIR__ . '/WrfRelay.php';
+        return function_exists('pcntl_fork') && class_exists(WrfRelay::class);
+    }
+
+    /**
+     * Запуск локального ретранслятора (scripts/relay.php) для upstream-прокси.
+     * Адрес upstream с учётными данными передаётся ребёнку через env, не через аргументы.
+     * @return array{proc:resource,listen:string,url:string}|null
+     */
+    public static function relayStart(string $upstream): ?array
+    {
+        if (!self::relayAvailable() || self::proxyParts($upstream) === null) {
+            return null;
+        }
+        $env = getenv();
+        $env[WrfRelay::ENV_UPSTREAM] = $upstream;
+        $spec = [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['file', '/dev/null', 'w']];
+        $proc = proc_open(escapeshellarg(PHP_BINARY) . ' ' . escapeshellarg(dirname(__DIR__) . '/scripts/relay.php'), $spec, $pipes, null, $env, ['create_new_session' => true]);
+        if (!is_resource($proc)) {
+            return null;
+        }
+        fclose($pipes[0]);
+        stream_set_timeout($pipes[1], 10);
+        $line = fgets($pipes[1]);
+        fclose($pipes[1]);
+        $d = is_string($line) ? json_decode($line, true) : null;
+        if (!is_array($d) || empty($d['ok']) || !is_string($d['listen'] ?? null)) {
+            self::relayStop(['proc' => $proc, 'listen' => '', 'url' => '']);
+            return null;
+        }
+        return ['proc' => $proc, 'listen' => $d['listen'], 'url' => 'http://' . $d['listen']];
+    }
+
+    /** Останов ретранслятора: SIGTERM всей группе процессов (родитель + ветки соединений), затем ожидание. */
+    public static function relayStop(array $relay): void
+    {
+        if (!is_resource($relay['proc'] ?? null)) {
+            return;
+        }
+        $st = proc_get_status($relay['proc']);
+        if (!empty($st['running'])) {
+            if (function_exists('posix_kill') && !posix_kill(-$st['pid'], SIGTERM)) {
+                proc_terminate($relay['proc'], SIGTERM);
+            }
+        }
+        proc_close($relay['proc']);
     }
 
     /**
@@ -310,10 +404,13 @@ final class WrfClient
         return null;
     }
 
-    /** Headless Chrome --dump-dom. Прокси не передаётся: Chrome не берёт учётные данные прокси
-     *  ни из аргумента, ни из env (references/methods.md, 2026-11-28), а адрес с учётными
-     *  данными в аргументе виден в списке процессов. */
-    public static function chromeFetch(string $url, int $timeoutMs = 30000): array
+    /**
+     * Headless Chrome --dump-dom. $proxyServer — только адрес без учётных данных (обычно локальный
+     * ретранслятор, http://127.0.0.1:PORT): Chrome не берёт учётные данные прокси ни из аргумента,
+     * ни из env (references/methods.md, 2026-11-28), а адрес с паролем в аргументе виден в списке процессов.
+     * @param string|null $proxyServer scheme://host:port или null
+     */
+    public static function chromeFetch(string $url, int $timeoutMs = 30000, ?string $proxyServer = null): array
     {
         $bin = self::chromeBin();
         if ($bin === null) {
@@ -321,7 +418,9 @@ final class WrfClient
         }
         $cmd = escapeshellarg($bin) . ' --headless=new --disable-gpu --disable-blink-features=AutomationControlled'
             . ' --window-size=1920,1080 --user-agent=' . escapeshellarg(self::CHROME_UA)
-            . ' --dump-dom --timeout=' . (int)$timeoutMs . ' ' . escapeshellarg($url) . ' 2>/dev/null';
+            . ' --dump-dom --timeout=' . (int)$timeoutMs
+            . ($proxyServer !== null && self::proxyParts($proxyServer) !== null && !self::proxyParts($proxyServer)['has_creds'] ? ' --proxy-server=' . escapeshellarg($proxyServer) : '')
+            . ' ' . escapeshellarg($url) . ' 2>/dev/null';
         $lines = [];
         exec($cmd, $lines, $rc);
         $body = implode("\n", $lines);
@@ -593,6 +692,91 @@ final class WrfClient
         }
         $data = is_array($d['data'] ?? null) ? $d['data'] : [];
         return (string)($data['content'] ?? $data['markdown'] ?? '');
+    }
+
+    /* ---------- Playwright ---------- */
+
+    public const ENV_PLAYWRIGHT_MODULES = 'WEB_RESEARCH_FALLBACK_PLAYWRIGHT_MODULES';
+
+    /** node из PATH или null. */
+    public static function nodeBin(): ?string
+    {
+        $out = [];
+        exec('command -v node 2>/dev/null', $out, $rc);
+        return $rc === 0 && isset($out[0]) && trim($out[0]) !== '' ? trim($out[0]) : null;
+    }
+
+    /**
+     * Каталог node_modules с модулем playwright: env WEB_RESEARCH_FALLBACK_PLAYWRIGHT_MODULES
+     * (задан — решает он, в том числе «модуля нет»); иначе поиск вверх от каталога запуска,
+     * затем от каталога навыка, затем кэш npx (~/.npm/_npx/<hash>/node_modules).
+     * null — модуль не найден.
+     */
+    public static function playwrightModules(?string $cwd = null, ?string $skillDir = null, ?string $home = null): ?string
+    {
+        // env задан — он решает: каталог с playwright или «модуля нет» (поиск не продолжается)
+        $env = getenv(self::ENV_PLAYWRIGHT_MODULES);
+        if (is_string($env) && $env !== '') {
+            return is_dir(rtrim($env, '/') . '/playwright') ? rtrim($env, '/') : null;
+        }
+        foreach (self::configDirs($cwd, $skillDir) as $dir) {
+            if (is_dir($dir . '/node_modules/playwright')) {
+                return $dir . '/node_modules';
+            }
+        }
+        $home = $home ?? (getenv('HOME') ?: null);
+        if (is_string($home) && $home !== '') {
+            foreach (glob($home . '/.npm/_npx/*/node_modules/playwright', GLOB_ONLYDIR) ?: [] as $hit) {
+                return dirname($hit);
+            }
+        }
+        return null;
+    }
+
+    /** Доступен ли способ playwright: node и модуль playwright. */
+    public static function playwrightAvailable(): bool
+    {
+        return self::nodeBin() !== null && self::playwrightModules() !== null;
+    }
+
+    /**
+     * Рендер через scripts/playwright-render.cjs: движки chrome → chromium → firefox → webkit,
+     * первый успешный. Прокси (с учётными данными или без) передаётся через env.
+     * @return array{body:string,status:int,note:string,url:string,engine:?string}
+     */
+    public static function playwrightRender(string $url, ?string $proxy, int $timeout, string $out): array
+    {
+        $node = self::nodeBin();
+        $modules = self::playwrightModules();
+        if ($node === null || $modules === null) {
+            return ['body' => '', 'status' => 0, 'note' => 'playwright not available (node or module missing)', 'url' => $url, 'engine' => null];
+        }
+        $env = getenv();
+        $env['NODE_PATH'] = $modules;
+        unset($env['WRF_PROXY']);
+        if ($proxy !== null) {
+            $env['WRF_PROXY'] = $proxy;
+        }
+        $script = dirname(__DIR__) . '/scripts/playwright-render.cjs';
+        $cmd = escapeshellarg($node) . ' ' . escapeshellarg($script) . ' ' . escapeshellarg($url) . ' --out ' . escapeshellarg($out) . ' --timeout ' . (int)$timeout;
+        $spec = [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']];
+        $proc = proc_open($cmd, $spec, $pipes, null, $env);
+        if (!is_resource($proc)) {
+            return ['body' => '', 'status' => 0, 'note' => 'playwright: process not started', 'url' => $url, 'engine' => null];
+        }
+        fclose($pipes[0]);
+        $stdout = stream_get_contents($pipes[1]) ?: '';
+        $stderr = stream_get_contents($pipes[2]) ?: '';
+        fclose($pipes[1]);
+        fclose($pipes[2]);
+        proc_close($proc);
+        $d = json_decode($stdout, true);
+        if (!is_array($d) || empty($d['ok'])) {
+            $err = is_array($d) ? (string)($d['error'] ?? 'render failed') : 'no JSON output';
+            return ['body' => '', 'status' => 0, 'note' => mb_substr($err, 0, 200), 'url' => $url, 'engine' => null];
+        }
+        $body = is_file($out) ? (string)file_get_contents($out) : '';
+        return ['body' => $body, 'status' => 200, 'note' => '', 'url' => $url, 'engine' => isset($d['engine']) ? (string)$d['engine'] : null];
     }
 
     /* ---------- CLI ---------- */

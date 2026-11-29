@@ -4,8 +4,8 @@ description: "Доступ к сайтам, которые не открываю
 license: MIT
 package: https://github.com/prikotov/web-research-fallback
 version: 0.1.0
-updated: 2026-11-29 03:05 UTC
-hash: 378d9535d459ca0605e41ccbccb176ae7f0c7710a517d4a878fd0d3ffb3a8bcb
+updated: 2026-11-29 03:33 UTC
+hash: e3c3ed19a5ee7a4a4081bbcfba8ed46ee2d45b85a1c2c6afc121bb65689998dd
 ---
 
 # Web Research Fallback
@@ -32,10 +32,11 @@ JS-challenge («Just a moment», «Client Challenge»). Не делай выво
 
 **Шаг 1: получить тело страницы, когда адрес известен**
 
-Запусти `fetch.php`. Скрипт сам перебирает способы доступа и сохраняет тело в файл.
+Запусти `fetch.php`. Скрипт сам перебирает способы доступа (curl → браузеры → reader-сервисы →
+архив) до первого успеха и сохраняет тело в файл.
 
 ```bash
-php <skill-dir>/scripts/fetch.php URL [--out FILE] [--timeout N] [--proxy URL] [--no-wayback] [--no-chrome]
+php <skill-dir>/scripts/fetch.php URL [--out FILE] [--timeout N] [--proxy URL] [--no-wayback] [--no-chrome] [--no-playwright]
 ```
 
 | Опция | Описание | Значения | По умолчанию |
@@ -45,7 +46,8 @@ php <skill-dir>/scripts/fetch.php URL [--out FILE] [--timeout N] [--proxy URL] [
 | `--timeout` | Секунд на попытку | целое ≥ 1 | 20 (вариации URL — 12) |
 | `--proxy` | Прокси явно, поверх env и конфига | URL прокси | из env/конфига |
 | `--no-wayback` | Не ходить в Wayback | флаг | выключено |
-| `--no-chrome` | Не ходить в headless Chrome | флаг | выключено |
+| `--no-chrome` | Не запускать headless Chrome (напрямую и через ретранслятор) | флаг | выключено |
+| `--no-playwright` | Не запускать Playwright | флаг | выключено |
 
 Результат шага: тело страницы — в файле `out`; JSON-отчёт — в stdout.
 
@@ -56,8 +58,8 @@ php <skill-dir>/scripts/fetch.php https://www.finam.ru/ --out /tmp/finam.html
 # Медленный сайт: больше времени на попытку
 php <skill-dir>/scripts/fetch.php https://example.com/ --timeout 40
 
-# Только direct и прокси, без архива и браузера
-php <skill-dir>/scripts/fetch.php https://example.com/ --no-wayback --no-chrome
+# Без браузеров и архива: только curl и reader-сервисы
+php <skill-dir>/scripts/fetch.php https://example.com/ --no-wayback --no-chrome --no-playwright
 
 # Закрытая статья: тело в дефолтный /tmp-файл, отчёт читает агент
 php <skill-dir>/scripts/fetch.php https://www.finam.ru/publications/item/dolya-fizlits-v-birzhevykh-torgakh-aktsiyami-v-oktyabre-sostavila-69-20251110-2119/
@@ -109,21 +111,25 @@ stdout — JSON; предупреждения — в stderr. Код выхода
 |------|----------|
 | `url` | Адрес, который проверяли |
 | `ok` | Получено ли тело (200 без JS-challenge) |
-| `method` | Каким способом взято: direct / direct-browser / proxy / chrome / jina / tavily / wayback и их вариации |
+| `method` | Каким способом взято: direct / direct-browser / proxy / chrome / chrome-proxy / playwright / playwright-proxy / jina / tavily / wayback и их вариации |
 | `status`, `bytes` | HTTP-статус и размер тела |
 | `out` | Путь к сохранённому телу: `.html`, для jina и tavily — `.md` |
 | `final_url` | Итоговый адрес после редиректов (для цитирования) |
 | `proxy_available` | Был ли прокси в рантайме |
 | `hint` | При TLS-отказе: причина и официальная ссылка установки сертификатов НУЦ Минцифры |
-| `attempts[]` | Каждая попытка: `method`, `status`, `note` (`challenge`, `js-shell`, `empty body`, `curl errno N`, `no snapshot`) |
+| `attempts[]` | Каждая попытка: `method`, `status`, `note` (`challenge`, `js-shell`, `empty body`, `curl errno N`, `no snapshot`, `engine=<движок>` для playwright: `chrome` — системный Google Chrome, `chromium` — сборка Playwright, `firefox`, `webkit`; `not available` для недоступного инструмента) |
+| `tools` | Какие браузерные способы доступны в этом окружении: `chrome`, `relay`, `playwright` (true/false) |
 | `error` | Текст ошибки ввода или `null` |
 
-- `method=chrome` / `method=jina`: тело получено рендером (браузер или reader);
+- `method=chrome` / `chrome-proxy` / `playwright` / `playwright-proxy` / `jina`: тело получено
+  рендером (браузер или reader); `-proxy` — с другим exit IP через ваш прокси;
 - `method=tavily`: тело — raw_content из tavily extract (нужен ключ в конфиге).
   У jina и tavily тело — markdown, разбирать как markdown, не как HTML.
 - `ok=false` не значит «источника нет»: смотри `attempts` (где сломалось) и
   пробуй другие источники. Цепочку способов скрипт проходит сам;
   порядок и обоснования — в README.
+- `tools.playwright=false` или `attempts` с `not available` — инструмент не установлен
+  (node с модулем playwright, Chrome, pcntl): установку решает пользователь, условия — в README.
 - Предупреждения (например, пополнение .gitignore) — в stderr, не в отчёте.
 
 ### search.php
@@ -157,6 +163,8 @@ stdout — JSON; предупреждения — в stderr. Код выхода
 - Не обходить платные подписки и авторизацию; Wayback — публичный архив.
 - Уважать rate limit: паузы, не долбить 429.
 - Временные файлы — в `/tmp`, не мусорить в проекте.
+- Адрес прокси с паролем не передавай браузерам и node в аргументах: скрипты навыка
+  передают его через env; делай так же, если запускаешь браузер вручную.
 - Отсутствие доступа ≠ отсутствие содержимого; содержимое за JS-challenge
   не додумывать. Факт — только из тела страницы, взятого через `fetch.php`.
 - Выход за границы навыка:

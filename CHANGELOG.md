@@ -1,8 +1,8 @@
 # Changelog
 
-## 0.1.0 — 2026-11-29 03:05 UTC
+## 0.1.0 — 2026-11-29 03:33 UTC
 
-hash: 378d9535d459ca0605e41ccbccb176ae7f0c7710a517d4a878fd0d3ffb3a8bcb
+hash: e3c3ed19a5ee7a4a4081bbcfba8ed46ee2d45b85a1c2c6afc121bb65689998dd
 
 - Первый выпуск. Проверка по чеклисту skill-creator и доработка формы и кода.
 - PR: #5
@@ -60,7 +60,28 @@ hash: 378d9535d459ca0605e41ccbccb176ae7f0c7710a517d4a878fd0d3ffb3a8bcb
   делает одну попытку, без повторного захода через прокси; правило «сверяй заголовки
   кандидатов с запросом» — в SKILL.md.
 
+### Новые способы доступа
+
+- Проблема: JS-challenge + геоблок или лимит по IP не брались: Chrome нельзя запустить
+  через прокси с паролем, а других браузерных движков в переборе не было.
+- Решение: `chrome-proxy` — Chrome через локальный ретранслятор прокси без авторизации
+  (`shared/WrfRelay.php`, `scripts/relay.php`: upstream http/https с Basic-auth, socks5 с
+  логином и паролем; слушает 127.0.0.1 на случайном порту; адрес upstream — только через env;
+  ветка pcntl на соединение, останов всей группой). Проверено на реальном прокси: YouTube
+  через Chrome — DOM 1,3 МБ за 6,5 с (без прокси — таймаут).
+- Решение: `playwright` / `playwright-proxy` — рендер через Playwright (`scripts/playwright-render.cjs`):
+  движки chrome → chromium → firefox → webkit, без `--enable-automation`, UA под версию
+  браузера, ожидание решения JS-challenge; авторизацию прокси берёт на себя Playwright.
+  Модуль ищется через env `WEB_RESEARCH_FALLBACK_PLAYWRIGHT_MODULES`, вверх от каталога
+  запуска, затем в кэше npx; системный Chrome — без загрузки браузеров. Проверено: tass.ru —
+  929 КБ за 5 с (28.11).
+- Триггер браузерных способов расширен: кроме JS-заглушек — HTTP-отказ 403/429 на всех
+  curl-способах (WAF режет curl по отпечатку TLS). Флаг `--no-playwright`; поле `tools`
+  в отчёте (`chrome`, `relay`, `playwright`) и пометки `not available` / `engine=<движок>`.
+
 ### Тесты
 
-- Офлайн: локальный HTTP-сервер фикстур (`tests/fixtures/router.php`) и фейковый chrome
-  в PATH; конфиг пользователя изолирован через env. Внешний интернет не нужен.
+- Офлайн: локальный HTTP-сервер фикстур (`tests/fixtures/router.php`), фейковый chrome
+  в PATH, поддельные upstream-прокси (HTTP с Basic-auth, TLS с самоподписанным сертификатом
+  теста, SOCKS5), заглушка модуля playwright; конфиг пользователя изолирован через env.
+  Внешний интернет и настоящие браузеры не нужны.

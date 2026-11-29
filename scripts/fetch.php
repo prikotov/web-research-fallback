@@ -3,19 +3,21 @@
 declare(strict_types=1);
 
 /**
- * fetch.php — перебор способов доступа к URL: direct → вариации → прокси → chrome → reader-сервисы → Wayback.
+ * fetch.php — перебор способов доступа к URL до первого успеха:
+ *   direct → direct-browser → варианты схемы → прокси → chrome → chrome-proxy (ретранслятор)
+ *   → playwright → playwright-proxy → jina → tavily → Wayback.
  *
- *   php <skill-dir>/scripts/fetch.php URL [--out FILE] [--timeout N] [--proxy URL] [--no-wayback] [--no-chrome]
+ *   php <skill-dir>/scripts/fetch.php URL [--out FILE] [--timeout N] [--proxy URL] [--no-wayback] [--no-chrome] [--no-playwright]
  *
  * Тело — в файл (out), JSON-отчёт — в stdout: {url, ok, method, status, bytes, out, final_url,
- * proxy_available, config, hint, attempts[{method,status,note}], error}. Секреты в отчёт не попадают.
- * Предупреждения — в stderr. Код выхода: 0 — тело получено, 1 — все способы мимо или неверный ввод.
+ * proxy_available, config, hint, attempts[{method,status,note}], tools, error}. Секреты в отчёт
+ * не попадают. Предупреждения — в stderr. Код выхода: 0 — тело получено, 1 — все способы мимо или неверный ввод.
  */
 require_once dirname(__DIR__) . '/shared/WrfClient.php';
 
-const USAGE = 'usage: php <skill-dir>/scripts/fetch.php URL [--out FILE] [--timeout N] [--proxy URL] [--no-wayback] [--no-chrome]';
+const USAGE = 'usage: php <skill-dir>/scripts/fetch.php URL [--out FILE] [--timeout N] [--proxy URL] [--no-wayback] [--no-chrome] [--no-playwright]';
 
-[$pos, $opt] = WrfClient::argv($argv, ['no-wayback', 'no-chrome']);
+[$pos, $opt] = WrfClient::argv($argv, ['no-wayback', 'no-chrome', 'no-playwright']);
 
 $url = $pos[0] ?? null;
 $timeout = WrfClient::intOpt($opt, 'timeout', 20, 1);
@@ -32,12 +34,14 @@ if ($url === null) {
     $error = '--timeout: expected an integer >= 1';
 }
 
-/** Одна попытка; true — тело получено. */
-$try = function (string $method, string $u, bool $useProxy = false, string $ua = WrfClient::UA, ?int $t = null, array $h = [], bool $chrome = false) use (&$attempts, &$result, &$tlsOnOriginal, &$proxy, $timeout, $url): bool {
-    $r = $chrome ? WrfClient::chromeFetch($u, ($t ?? $timeout) * 1000) : WrfClient::fetch($u, $useProxy ? $proxy : null, $ua, $t ?? $timeout, null, $h);
+/** Зафиксировать попытку; true — тело получено. $engine — для способов с выбором движка (в пометке). */
+$record = function (string $method, array $r, ?string $engine = null) use (&$attempts, &$result, &$tlsOnOriginal, $url): bool {
     $note = WrfClient::attemptNote($r);
+    if ($engine !== null && $note === '') {
+        $note = 'engine=' . $engine;
+    }
     $attempts[] = ['method' => $method, 'status' => $r['status'], 'note' => $note];
-    if ($u === $url && WrfClient::isTlsError($note)) {
+    if (($r['url'] ?? $url) === $url && WrfClient::isTlsError($note)) {
         $tlsOnOriginal = true;
     }
     if ($result === null && $r['status'] === 200 && $r['body'] !== '' && !in_array($note, WrfClient::JS_NOTES, true)) {
@@ -45,9 +49,14 @@ $try = function (string $method, string $u, bool $useProxy = false, string $ua =
     }
     return $result !== null;
 };
+/** Попытка curl. */
+$try = function (string $method, string $u, bool $useProxy = false, string $ua = WrfClient::UA, ?int $t = null, array $h = []) use ($record, &$proxy, $timeout): bool {
+    return $record($method, WrfClient::fetch($u, $useProxy ? $proxy : null, $ua, $t ?? $timeout, null, $h));
+};
 $lastNote = static function () use (&$attempts): string {
     return (string)end($attempts)['note'];
 };
+/** Была ли JS-заглушка (challenge / js-shell / empty body) хоть в одной попытке. */
 $jsSeen = static function () use (&$attempts): bool {
     foreach ($attempts as $a) {
         if (in_array($a['note'], WrfClient::JS_NOTES, true)) {
@@ -56,6 +65,21 @@ $jsSeen = static function () use (&$attempts): bool {
     }
     return false;
 };
+/** Отказ по HTTP (403/429) хоть в одной попытке — WAF или лимит по IP: браузер и смена IP могут помочь. */
+$httpRefused = static function () use (&$attempts): bool {
+    foreach ($attempts as $a) {
+        if (in_array($a['status'], [403, 429], true)) {
+            return true;
+        }
+    }
+    return false;
+};
+
+$tools = [
+    'chrome' => WrfClient::chromeBin() !== null,
+    'relay' => WrfClient::relayAvailable(),
+    'playwright' => WrfClient::playwrightAvailable(),
+];
 
 if ($error === null) {
     WrfClient::ensureConfigIgnored();
@@ -91,10 +115,47 @@ if ($error === null) {
                 }
             }
         }
-        // Chrome-способ (приём news-web): JS-челлендж, JS-оболочка или пустое тело — рендерим браузером.
-        // Прокси chrome не передаётся (см. WrfClient::chromeFetch).
-        if ($result === null && $jsSeen() && !isset($opt['no-chrome'])) {
-            $try('chrome', $url, false, WrfClient::CHROME_UA, null, [], true);
+        // Браузерные способы: JS-челлендж, JS-оболочка, пустое тело или HTTP-отказ (403/429) на всех curl-способах.
+        $needBrowser = $jsSeen() || $httpRefused();
+        if ($result === null && $needBrowser && !isset($opt['no-chrome'])) {
+            // Headless Chrome напрямую. Прокси с учётными данными Chrome не берёт (WrfClient::chromeFetch).
+            $record('chrome', WrfClient::chromeFetch($url, $timeout * 1000));
+            if ($result === null && $proxy !== null) {
+                if (!$tools['relay']) {
+                    $attempts[] = ['method' => 'chrome-proxy', 'status' => null, 'note' => 'relay unavailable (pcntl missing)'];
+                } elseif ($tools['chrome']) {
+                    // Chrome → локальный ретранслятор без авторизации → прокси с учётными данными (другой exit IP).
+                    $relay = WrfClient::relayStart($proxy);
+                    if ($relay !== null) {
+                        try {
+                            $record('chrome-proxy', WrfClient::chromeFetch($url, $timeout * 1000, $relay['url']));
+                        } finally {
+                            WrfClient::relayStop($relay);
+                        }
+                    } else {
+                        $attempts[] = ['method' => 'chrome-proxy', 'status' => null, 'note' => 'relay not started'];
+                    }
+                }
+            }
+        }
+        if ($result === null && $needBrowser && !isset($opt['no-playwright'])) {
+            if (!$tools['playwright']) {
+                $attempts[] = ['method' => 'playwright', 'status' => null, 'note' => 'playwright not available (node or module missing)'];
+            } else {
+                $pwOut = (string)tempnam(sys_get_temp_dir(), 'wrf_pw_');
+                $pw = function (string $method, ?string $p) use ($record, $pwOut, $url, $timeout): void {
+                    $r = WrfClient::playwrightRender($url, $p, $timeout, $pwOut);
+                    $record($method, $r, $r['engine']);
+                    @unlink($pwOut);
+                };
+                // напрямую имеет смысл, если direct дошёл до HTTP; затем через прокси (Playwright сам отвечает на 407)
+                if (($attempts[0]['status'] ?? 0) > 0) {
+                    $pw('playwright', null);
+                }
+                if ($result === null && $proxy !== null) {
+                    $pw('playwright-proxy', $proxy);
+                }
+            }
         }
         // Jina reader (r.jina.ai): рендерит JS, отдаёт markdown; из РФ только прокси.
         if ($result === null && $jsSeen() && $proxy !== null) {
@@ -153,6 +214,7 @@ WrfClient::emit([
     'config' => $configPath,
     'hint' => $hint,
     'attempts' => $attempts,
+    'tools' => $tools,
     'error' => $error,
 ]);
 if ($error !== null) {

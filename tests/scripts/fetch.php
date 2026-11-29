@@ -1,20 +1,25 @@
 <?php
 /**
  * Тесты fetch: тестируемый файл scripts/fetch.php — вызов скрипта как его зовёт агент.
- * Fixture — локальный HTTP-сервер (tests/fixtures/router.php) и фейковый chrome в PATH.
+ * Fixture — локальный HTTP-сервер (tests/fixtures/router.php), фейковый chrome в PATH,
+ * поддельный upstream-прокси с Basic-auth (для chrome-proxy) и заглушка модуля playwright.
  * Проверяются код выхода, JSON-контракт stdout, перебор способов, отсутствие секрета в выводе.
  * Запуск: php tests/scripts/fetch.php (или через tests/run.php). Код выхода 0/1.
  */
 declare(strict_types=1);
 
 require_once __DIR__ . '/../lib.php';
+require_once dirname(__DIR__, 2) . '/shared/WrfClient.php';
 
 $root = dirname(__DIR__, 2);
 $script = $root . '/scripts/fetch.php';
+$stub = $root . '/tests/fixtures/playwright-stub/node_modules';
 $tmp = sys_get_temp_dir() . '/wrf_test_fetch_' . getmypid();
 mkdir($tmp);
 $path0 = (string)getenv('PATH');
 $server = null;
+$upstream = null;
+$baseline = relayProcesses();
 
 /** @return array{rc:int,stdout:string,stderr:string,report:array} */
 $run = function (array $args, array $env = []) use ($script, $tmp, $path0): array {
@@ -24,7 +29,7 @@ $run = function (array $args, array $env = []) use ($script, $tmp, $path0): arra
 };
 $keys = static fn (array $report): string => implode(',', array_keys($report));
 $notes = static fn (array $report): string => implode(';', array_map(static fn ($a) => $a['method'] . '=' . $a['note'], $report['attempts'] ?? []));
-$CONTRACT = 'url,ok,method,status,bytes,out,final_url,proxy_available,config,hint,attempts,error';
+$CONTRACT = 'url,ok,method,status,bytes,out,final_url,proxy_available,config,hint,attempts,tools,error';
 
 try {
     check(lintOk($script), 'php -l scripts/fetch.php');
@@ -97,6 +102,54 @@ try {
     check($r['rc'] === 1 && ($r['report']['ok'] ?? true) === false && str_starts_with($notes($r['report']), 'direct=;direct-browser=;direct-variant-1=curl errno 35'), '404: варианты перебраны, код 1');
     check(($r['report']['hint'] ?? null) === null, '404: hint нет');
 
+    // ---- Чистый 403 на всех curl-способах → браузер (новый триггер, кроме JS-заглушек)
+    $r = $run([$base . '/forbid403', '--out', $tmp . '/403.html', '--no-wayback', '--no-playwright'], ['PATH' => pathWith(fakeChromeDir($tmp, $dom))]);
+    check($r['rc'] === 0 && ($r['report']['method'] ?? '') === 'chrome' && str_starts_with($notes($r['report']), 'direct=;direct-browser=;direct-variant-1=curl errno 35;chrome='), '403: отказ по HTTP → chrome, успех');
+
+    // ---- chrome-proxy: chrome напрямую не прошёл, через ретранслятор к прокси с паролем — прошёл
+    $upHostPort = substr($server['url'], strlen('http://'));
+    $upstream = startFixtureProcess(escapeshellarg(PHP_BINARY) . ' ' . escapeshellarg($root . '/tests/fixtures/upstream-proxy.php') . ' --auth user:SECRET --log ' . escapeshellarg($tmp . '/upstream.log'));
+    $r = $run([$base . '/challenge', '--out', $tmp . '/cp.html', '--no-wayback', '--no-playwright', '--proxy', 'http://user:SECRET@' . ($upstream['info']['listen'] ?? '127.0.0.1:9')], ['PATH' => pathWith(fakeChromeDir($tmp, $dom, true))]);
+    $m = array_column($r['report']['attempts'] ?? [], 'method');
+    check($r['rc'] === 0 && ($r['report']['method'] ?? '') === 'chrome-proxy' && file_get_contents($tmp . '/cp.html') === $dom, 'chrome-proxy: тело получено через ретранслятор');
+    check(in_array('chrome', $m, true) && in_array('chrome-proxy', $m, true) && array_search('chrome-proxy', $m, true) === array_search('chrome', $m, true) + 1, 'chrome-proxy: идёт сразу после chrome');
+    check(($r['report']['tools']['relay'] ?? false) === true && ($r['report']['proxy_available'] ?? false) === true, 'chrome-proxy: tools.relay=true, proxy_available=true');
+    check(!str_contains($r['stdout'], 'SECRET') && !str_contains($r['stderr'], 'SECRET'), 'chrome-proxy: пароль прокси не попадает в stdout/stderr');
+    check(is_file($tmp . '/upstream.log') && str_contains((string)file_get_contents($tmp . '/upstream.log'), ' auth=ok'), 'chrome-proxy: curl-попытки дошли до upstream с авторизацией');
+    stopFixtureProcess($upstream);
+    $upstream = null;
+    check(relayProcesses() === $baseline, 'chrome-proxy: ретранслятор остановлен, процессов не осталось');
+
+    // ---- chrome-proxy без chrome в PATH — не запускается
+    $r = $run([$base . '/challenge', '--no-wayback', '--no-playwright', '--proxy', 'http://user:SECRET@127.0.0.1:1'], ['PATH' => pathOnly($tmp . '/nobin')]);
+    $n = $notes($r['report']);
+    check($r['rc'] === 1 && str_contains($n, 'chrome=no chrome binary') && !str_contains($n, 'chrome-proxy'), 'chrome-proxy: без chrome не запускается');
+
+    // ---- playwright: заглушка модуля, системный chrome (channel); прямой запуск, затем через прокси
+    $nodePath = pathWithNodeOnly($tmp);
+    check($nodePath !== null, 'node есть в PATH (для тестов playwright)');
+    $pwEnv = array_merge(isolatedEnv($tmp), ['WEB_RESEARCH_FALLBACK_PLAYWRIGHT_MODULES' => $stub, 'WRF_STUB_MODE' => 'ok', 'PATH' => $nodePath ?: pathOnly($tmp . '/nobin')]);
+    $r = runPhp($script, [$base . '/challenge', '--out', $tmp . '/pw.html', '--no-chrome', '--no-wayback'], $pwEnv);
+    $d = json_decode($r['stdout'], true) ?: [];
+    check($r['rc'] === 0 && ($d['method'] ?? '') === 'playwright' && str_contains((string)file_get_contents($tmp . '/pw.html'), 'Rendered by stub'), 'playwright: сработал после отказа curl и chrome');
+    check(($d['tools']['playwright'] ?? false) === true && ($d['tools']['chrome'] ?? true) === false, 'playwright: tools отражает наличие инструментов');
+    $pwAttempts = array_values(array_filter($d['attempts'] ?? [], static fn ($a) => str_starts_with((string)$a['method'], 'playwright')));
+    check(count($pwAttempts) === 1 && $pwAttempts[0]['method'] === 'playwright' && $pwAttempts[0]['note'] === 'engine=chrome', 'playwright: попытка с движком в пометке');
+    $pwEnv2 = array_merge($pwEnv, ['WRF_STUB_MODE' => 'fail_direct']);
+    $r = runPhp($script, [$base . '/challenge', '--out', $tmp . '/pw2.html', '--no-chrome', '--no-wayback', '--proxy', 'http://u:SECRETPW@127.0.0.1:1'], $pwEnv2);
+    $d = json_decode($r['stdout'], true) ?: [];
+    $pwAttempts = array_values(array_filter($d['attempts'] ?? [], static fn ($a) => str_starts_with((string)$a['method'], 'playwright')));
+    check($r['rc'] === 0 && ($d['method'] ?? '') === 'playwright-proxy' && count($pwAttempts) === 2 && str_contains((string)$pwAttempts[0]['note'], 'ERR_CONNECTION_RESET'), 'playwright-proxy: после провала прямого — через прокси');
+    check(!str_contains($r['stdout'], 'SECRETPW') && !str_contains($r['stderr'], 'SECRETPW'), 'playwright-proxy: пароль прокси не попадает в stdout/stderr');
+    $r = runPhp($script, [$base . '/challenge', '--no-chrome', '--no-wayback', '--no-playwright'], $pwEnv);
+    $d = json_decode($r['stdout'], true) ?: [];
+    $pwAttempts = array_values(array_filter($d['attempts'] ?? [], static fn ($a) => str_starts_with((string)$a['method'], 'playwright')));
+    check($r['rc'] === 1 && $pwAttempts === [] && !str_contains(implode(';', array_column($d['attempts'] ?? [], 'note')), 'playwright'), 'no-playwright: попыток playwright нет');
+
+    // ---- playwright недоступен — попытка с пометкой, чтобы было видно, почему не пробовали
+    $r = $run([$base . '/challenge', '--no-chrome', '--no-wayback'], ['PATH' => pathOnly($tmp . '/nobin')]);
+    check($r['rc'] === 1 && str_contains($notes($r['report']), 'playwright=playwright not available') && ($r['report']['tools']['playwright'] ?? true) === false, 'playwright: недоступен — пометка в attempts, tools.playwright=false');
+
     // ---- Флаги не глотают следующий аргумент; --out по умолчанию в /tmp
     $r = $run(['--no-wayback', '--no-chrome', $base . '/ok'], ['PATH' => pathOnly($tmp . '/nobin')]);
     check($r['rc'] === 0 && ($r['report']['url'] ?? '') === $base . '/ok' && str_starts_with((string)($r['report']['out'] ?? ''), '/tmp/wrf_') && str_ends_with((string)($r['report']['out'] ?? ''), '.html'), 'flags: флаги перед URL, out по умолчанию /tmp/wrf_<hash>.html');
@@ -104,6 +157,7 @@ try {
         unlink((string)$r['report']['out']);
     }
 } finally {
+    stopFixtureProcess($upstream);
     stopFixtureServer($server);
     putenv('PATH=' . $path0);
     rmrf($tmp);

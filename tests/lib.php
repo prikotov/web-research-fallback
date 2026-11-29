@@ -32,7 +32,31 @@ function lintOk(string $file): bool
 function isolatedEnv(string $tmp): array
 {
     // no_proxy сброшен: curl не должен обходить прокси для 127.0.0.1 (зависит от окружения пользователя)
-    return ['WEB_RESEARCH_FALLBACK_CONFIG' => $tmp . '/none.json', 'WEB_RESEARCH_FALLBACK_PROXY' => '', 'no_proxy' => '', 'NO_PROXY' => ''];
+    // playwright-модуль: env задан и указывает в никуда → навык считает способ недоступным (без поиска по диску)
+    return ['WEB_RESEARCH_FALLBACK_CONFIG' => $tmp . '/none.json', 'WEB_RESEARCH_FALLBACK_PROXY' => '', 'WEB_RESEARCH_FALLBACK_PLAYWRIGHT_MODULES' => $tmp . '/no-node_modules', 'no_proxy' => '', 'NO_PROXY' => ''];
+}
+
+/**
+ * Запуск команды в отдельном процессе (через sh).
+ * @param array<string,string> $env поверх окружения (пустая строка сбрасывает переменную)
+ * @return array{rc:int,stdout:string,stderr:string}
+ */
+function runProc(string $cmd, array $env = [], ?string $cwd = null): array
+{
+    $envArr = getenv();
+    foreach ($env as $k => $v) {
+        $envArr[$k] = $v;
+    }
+    $proc = proc_open($cmd, [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes, $cwd, $envArr);
+    if (!is_resource($proc)) {
+        throw new RuntimeException('proc_open failed: ' . $cmd);
+    }
+    fclose($pipes[0]);
+    $stdout = stream_get_contents($pipes[1]) ?: '';
+    $stderr = stream_get_contents($pipes[2]) ?: '';
+    fclose($pipes[1]);
+    fclose($pipes[2]);
+    return ['rc' => proc_close($proc), 'stdout' => $stdout, 'stderr' => $stderr];
 }
 
 /**
@@ -48,20 +72,7 @@ function runPhp(string $script, array $args = [], array $env = [], ?string $cwd 
     foreach ($args as $a) {
         $cmd .= ' ' . escapeshellarg($a);
     }
-    $envArr = getenv();
-    foreach ($env as $k => $v) {
-        $envArr[$k] = $v;
-    }
-    $proc = proc_open($cmd, [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes, $cwd, $envArr);
-    if (!is_resource($proc)) {
-        throw new RuntimeException('proc_open failed: ' . $script);
-    }
-    fclose($pipes[0]);
-    $stdout = stream_get_contents($pipes[1]) ?: '';
-    $stderr = stream_get_contents($pipes[2]) ?: '';
-    fclose($pipes[1]);
-    fclose($pipes[2]);
-    return ['rc' => proc_close($proc), 'stdout' => $stdout, 'stderr' => $stderr];
+    return runProc($cmd, $env, $cwd);
 }
 
 /**
@@ -108,19 +119,40 @@ function stopFixtureServer(?array $server): void
 }
 
 /**
- * Фейковый google-chrome для PATH: печатает $body (пустая строка — exit 1 без вывода).
+ * Фейковый google-chrome для PATH: печатает $body (пустая строка — exit 1 без вывода);
+ * $onlyWithProxy — печатает тело, только если среди аргументов есть --proxy-server= (иначе exit 1).
  * Возвращает каталог, который ставится первым в PATH.
  */
-function fakeChromeDir(string $tmp, string $body): string
+function fakeChromeDir(string $tmp, string $body, bool $onlyWithProxy = false): string
 {
-    $bin = $tmp . '/bin';
+    $bin = $tmp . '/bin-' . md5($body . ($onlyWithProxy ? '1' : '0'));
     if (!is_dir($bin)) {
         mkdir($bin, 0755, true);
     }
-    $script = $body === '' ? "#!/bin/sh\nexit 1\n" : "#!/bin/sh\nprintf '%s\\n' " . escapeshellarg($body) . "\n";
+    $script = $body === '' ? "#!/bin/sh\nexit 1\n" : "#!/bin/sh\n" . ($onlyWithProxy ? "case \"$*\" in *--proxy-server=*) ;; *) exit 1;; esac\n" : '') . "printf '%s\\n' " . escapeshellarg($body) . "\n";
     file_put_contents($bin . '/google-chrome', $script);
     chmod($bin . '/google-chrome', 0755);
     return $bin;
+}
+
+/**
+ * PATH с каталогом, где есть только node (симлинк) — для тестов playwright без chrome в PATH.
+ * Возвращает null, если node нет.
+ */
+function pathWithNodeOnly(string $tmp): ?string
+{
+    $node = \WrfClient::nodeBin();
+    if ($node === null) {
+        return null;
+    }
+    $dir = $tmp . '/nodebin';
+    if (!is_dir($dir)) {
+        mkdir($dir, 0755, true);
+    }
+    if (!file_exists($dir . '/node')) {
+        symlink($node, $dir . '/node');
+    }
+    return $dir;
 }
 
 /** PATH с каталогом $dir первым. */
@@ -136,6 +168,58 @@ function pathOnly(string $dir): string
         mkdir($dir, 0755, true);
     }
     return $dir;
+}
+
+/**
+ * Фоновый процесс фикстуры (CLI-сервер), печатающий первую строкой JSON о готовности.
+ * @param array<string,string> $env поверх окружения
+ * @return array{proc:resource,info:array<string,mixed>}
+ */
+function startFixtureProcess(string $cmd, array $env = []): array
+{
+    $envArr = getenv();
+    foreach ($env as $k => $v) {
+        $envArr[$k] = $v;
+    }
+    $proc = proc_open($cmd, [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['file', '/dev/null', 'w']], $pipes, null, $envArr);
+    if (!is_resource($proc)) {
+        throw new RuntimeException('fixture process not started: ' . $cmd);
+    }
+    fclose($pipes[0]);
+    stream_set_timeout($pipes[1], 10);
+    $line = fgets($pipes[1]);
+    fclose($pipes[1]);
+    $info = is_string($line) ? json_decode($line, true) : null;
+    if (!is_array($info)) {
+        proc_terminate($proc);
+        proc_close($proc);
+        throw new RuntimeException('fixture process printed no ready line: ' . $cmd);
+    }
+    return ['proc' => $proc, 'info' => $info];
+}
+
+/** @param array{proc:resource}|null $p */
+function stopFixtureProcess(?array $p): void
+{
+    if ($p === null || !is_resource($p['proc'])) {
+        return;
+    }
+    proc_terminate($p['proc']);
+    proc_close($p['proc']);
+}
+
+/** Число живых процессов ретранслятора (scripts/relay.php) — для проверки «не осиротел». */
+function relayProcesses(): int
+{
+    $out = [];
+    exec("ps -eo args= 2>/dev/null", $out);
+    $n = 0;
+    foreach ($out as $line) {
+        if (preg_match('~^\S*php(\d+(\.\d+)*)?\s+\S*scripts/relay\.php(\s|$)~', trim($line))) {
+            $n++;
+        }
+    }
+    return $n;
 }
 
 function rmrf(string $dir): void

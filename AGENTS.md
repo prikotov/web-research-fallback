@@ -3,9 +3,9 @@
 ## Что это за проект
 
 **web-research-fallback** — навык для ИИ-агентов: доступ к веб-источникам, к которым
-затруднён доступ (перебор способов: direct → прокси → headless Chrome →
-reader-сервисы → Wayback), и поиск источников для агентов
-(tavily/brave/jina/ddg/bing). PHP 8.4+, ext-curl, без composer.
+затруднён доступ (перебор способов: direct → прокси → headless Chrome напрямую и через
+ретранслятор → Playwright → reader-сервисы → Wayback), и поиск источников для агентов
+(tavily/brave/jina/ddg/bing). PHP 8.4+, ext-curl; опционально pcntl, node + playwright.
 
 Назначение файлов:
 
@@ -25,23 +25,40 @@ reader-сервисы → Wayback), и поиск источников для а
 
 ```
 shared/WrfClient.php — общий клиент: конфиг/прокси, fetch, детекторы отказов
-                       (challenge/js-shell/empty body/сеть/TLS), chrome, wayback,
-                       поисковые движки, reader/extract, разбор выдачи (чистые функции)
+                       (challenge/js-shell/empty body/сеть/TLS), chrome, запуск ретранслятора,
+                       playwright, wayback, поисковые движки, reader/extract, разбор выдачи
+shared/WrfRelay.php  — локальный ретранслятор прокси без авторизации: upstream http/https
+                       (Basic) и socks5 (логин/пароль), ветка на соединение (pcntl)
 scripts/fetch.php     — перебор способов доступа к URL; тело в файл, JSON-отчёт
 scripts/search.php    — поиск источников; JSON со списком кандидатов
-references/methods.md — справочник: сайты, движки, reader-сервисы, коды
-tests/                — тесты зеркально исходникам: tests/scripts/ (fetch, search),
-                       tests/shared/ (wrfclient), tests/docs/ (skill-md, md-hygiene);
-                       lib.php — помощники, run.php — раннер, fixtures/ — HTTP-роутер
-                       и фрагменты реальной выдачи поисковиков
+scripts/relay.php     — служебный: точка входа ретранслятора (запускает fetch.php)
+scripts/playwright-render.cjs — служебный: рендер URL через Playwright, движки по порядку
+references/methods.md — справочник: сайты, движки, браузеры и прокси, коды (с датой проверки)
+tests/                — тесты зеркально исходникам: tests/scripts/ (fetch, search, relay,
+                       playwright-render), tests/shared/ (wrfclient), tests/docs/ (skill-md,
+                       md-hygiene); lib.php — помощники, run.php — раннер, fixtures/ —
+                       HTTP-роутер, поддельные upstream-прокси (HTTP/TLS/SOCKS5),
+                       заглушка модуля playwright, фрагменты выдачи поисковиков
 .github/workflows/ci.yml — CI: php -l + php tests/run.php на каждый push/PR
 ```
 
 **Контракт вывода `fetch.php`** (stdout, машиночитаемый, не ломать):
 `url, ok, method, status, bytes, out, final_url, proxy_available, config, hint,
-attempts[{method,status,note}], error`. Пометки note: `challenge`, `js-shell`,
-`empty body`, `curl errno N`, `no snapshot`. Код выхода 0/1; при неверном вводе —
-JSON с `ok=false` и текстом в `error`.
+attempts[{method,status,note}], tools{chrome,relay,playwright}, error`. Пометки note:
+`challenge`, `js-shell`, `empty body`, `curl errno N`, `no snapshot`, `engine=<движок>`
+(playwright), `<инструмент> not available`. Код выхода 0/1; при неверном вводе —
+JSON с `ok=false` и текстом в `error`. Способы: direct, direct-browser, direct-variant-N,
+proxy, proxy-variant-N, chrome, chrome-proxy, playwright, playwright-proxy, jina, tavily,
+wayback, wayback-proxy.
+
+**Контракт `scripts/relay.php`**: stdin не нужен; env `WRF_RELAY_UPSTREAM` — адрес upstream
+с учётными данными; stdout — одна строка `{"ok":true,"listen":"127.0.0.1:PORT"}`;
+ошибки — в stderr без адреса upstream. Останов — SIGTERM группе процессов
+(`WrfClient::relayStop`).
+
+**Контракт `scripts/playwright-render.cjs`**: `URL --out FILE [--timeout N] [--engines…]`;
+прокси — env `WRF_PROXY`; stdout — JSON `{ok, engine, bytes, title, status, error, errors}`;
+учётные данные прокси из ошибок маскируются.
 
 **Контракт вывода `search.php`**: `query, engine, method, status, note,
 results[{title,url,snippet}], attempts[{engine,method,status,note}], config, error`.
@@ -64,6 +81,12 @@ results[{title,url,snippet}], attempts[{engine,method,status,note}], config, err
   сайтов запрещён (robots) — только точечные запросы.
 - Новое поведение сайтов и способов фиксировать в `references/methods.md`
   с датой проверки; отрицательные результаты — тоже.
+- Секреты в дочерние процессы (ретранслятор, node) — только через env; добавляя аргумент
+  командной строки, проверь, что он не может нести адрес прокси с паролем.
+- Ретранслятор: одна ветка pcntl на соединение, жизнь ветки ограничена `pcntl_alarm`;
+  останов — SIGTERM всей группе (proc_open с `create_new_session`); тест проверяет, что
+  процессов не осталось. Тесты ретранслятора — на поддельных upstream-прокси фикстур
+  (`tests/fixtures/upstream-proxy.php`, `upstream-socks5.php`), без сети.
 - Для каждого скрипта — тест зеркально пути: `scripts/x.php` → `tests/scripts/x.php`,
   `shared/WrfClient.php` → `tests/shared/wrfclient.php`; регистрируй в `tests/run.php`.
   Тесты офлайн: сеть — localhost-сервер фикстур, chrome — фейковый бинарник в PATH,

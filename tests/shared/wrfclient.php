@@ -176,6 +176,45 @@ try {
     check(WrfClient::intOpt(['n' => 'abc'], 'n', 7, 1) === null && WrfClient::intOpt(['n' => ''], 'n', 7, 1) === null, 'intOpt: не число — null');
     check(WrfClient::intOpt(['n' => true], 'n', 7, 1) === null, 'intOpt: флаг без значения — null');
 
+    // ---- Прокси: разбор адреса на части и адрес без пароля
+    $pp = WrfClient::proxyParts('https://u:p%40w%3A@proxy.example:8443');
+    check($pp === ['scheme' => 'https', 'host' => 'proxy.example', 'port' => 8443, 'user' => 'u', 'pass' => 'p@w:', 'has_creds' => true], 'proxyParts: https, порт, URL-декодирование пароля');
+    check((WrfClient::proxyParts('http://proxy.example')['port'] ?? 0) === 80 && (WrfClient::proxyParts('https://proxy.example')['port'] ?? 0) === 443 && (WrfClient::proxyParts('socks5://proxy.example')['port'] ?? 0) === 1080, 'proxyParts: порты по умолчанию');
+    check((WrfClient::proxyParts('socks5h://127.0.0.1:1080')['scheme'] ?? '') === 'socks5' && (WrfClient::proxyParts('http://127.0.0.1:3128')['has_creds'] ?? true) === false, 'proxyParts: socks5h → socks5; без пароля has_creds=false');
+    check(WrfClient::proxyParts('ftp://x') === null && WrfClient::proxyParts('not a url') === null && WrfClient::proxyParts('http://') === null, 'proxyParts: чужая схема и мусор — null');
+    check(WrfClient::proxyWithoutCreds('https://u:SECRET@h.example:1') === 'https://h.example:1', 'proxyWithoutCreds: пароль убран');
+
+    // ---- Playwright: где искать модуль
+    putenv('WEB_RESEARCH_FALLBACK_PLAYWRIGHT_MODULES=' . $tmp . '/nope');
+    check(WrfClient::playwrightModules() === null, 'playwrightModules: env задан и ведет в никуда — null, без поиска по диску');
+    $stub = $root . '/tests/fixtures/playwright-stub/node_modules';
+    putenv('WEB_RESEARCH_FALLBACK_PLAYWRIGHT_MODULES=' . $stub);
+    check(WrfClient::playwrightModules() === $stub, 'playwrightModules: env задан — он решает');
+    putenv('WEB_RESEARCH_FALLBACK_PLAYWRIGHT_MODULES'); // env не задан — работает поиск
+    mkdir($tmp . '/proj/node_modules/playwright', 0755, true);
+    check(WrfClient::playwrightModules($tmp . '/proj/a/b', $tmp . '/skill') === $tmp . '/proj/node_modules', 'playwrightModules: поиск вверх от каталога запуска');
+    check(WrfClient::playwrightModules($tmp . '/elsewhere', $tmp . '/skill/sub', $tmp . '/home') === null, 'playwrightModules: нет нигде — null');
+    mkdir($tmp . '/home/.npm/_npx/abc/node_modules/playwright', 0755, true);
+    check(WrfClient::playwrightModules($tmp . '/elsewhere', $tmp . '/skill/sub', $tmp . '/home') === $tmp . '/home/.npm/_npx/abc/node_modules', 'playwrightModules: кэш npx — последний источник');
+    putenv('WEB_RESEARCH_FALLBACK_PLAYWRIGHT_MODULES=' . $stub);
+    check(WrfClient::playwrightAvailable() === (WrfClient::nodeBin() !== null), 'playwrightAvailable: node + модуль из env');
+    putenv('WEB_RESEARCH_FALLBACK_PLAYWRIGHT_MODULES=' . $tmp . '/none-' . getmypid());
+
+    // ---- chromeFetch: адрес прокси без пароля уходит в --proxy-server, с паролем — не уходит
+    $argBin = $tmp . '/argbin';
+    mkdir($argBin);
+    file_put_contents($argBin . '/google-chrome', "#!/bin/sh\nprintf '%s\\n' \"\$@\"\n");
+    chmod($argBin . '/google-chrome', 0755);
+    putenv('PATH=' . pathWith($argBin));
+    $r = WrfClient::chromeFetch('https://x.example/', 5000, 'http://127.0.0.1:1');
+    check(str_contains($r['body'], '--proxy-server=http://127.0.0.1:1') && str_contains($r['body'], '--user-agent=' . WrfClient::CHROME_UA), 'chromeFetch: --proxy-server без пароля передан');
+    $r = WrfClient::chromeFetch('https://x.example/', 5000, 'http://u:SECRET@127.0.0.1:1');
+    check(!str_contains($r['body'], 'SECRET') && !str_contains($r['body'], '--proxy-server'), 'chromeFetch: адрес с паролем в аргументы не попадает');
+    $r = WrfClient::chromeFetch('https://x.example/', 5000, null);
+    check(!str_contains($r['body'], '--proxy-server'), 'chromeFetch: без прокси — без аргумента');
+    putenv('PATH=' . $path0);
+    check(WrfClient::relayAvailable() === function_exists('pcntl_fork'), 'relayAvailable: зависит от pcntl');
+
     // ---- fetch на localhost
     $server = startFixtureServer();
     $base = $server['url'];
