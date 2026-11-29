@@ -120,7 +120,8 @@ try {
     check(str_contains($resp, '{"ok":true}'), 'CONNECT: обмен через туннель до цели');
     check(in_array("CONNECT {$httpHostPort} auth=ok", $upLines(), true), 'CONNECT: к upstream ушёл с авторизацией');
     WrfClient::relayStop($relay);
-    check(relayProcesses() === $baseline, 'relay: после остановки процессов не осталось');
+    $left = array_diff_key(relayProcesses(), $baseline);
+    check($left === [], 'relay: после остановки процессов не осталось' . ($left ? ' — остались: ' . json_encode($left) : ''));
 
     // ---- Неверный пароль upstream: 407 прозрачно клиенту
     $relay = $relayFor('http://u:WRONG@' . $upAddr);
@@ -134,7 +135,8 @@ try {
     fclose($conn);
     check(str_contains($resp, ' 407 '), 'CONNECT: неверный пароль — 407 прозрачно клиенту');
     WrfClient::relayStop($relay);
-    check(relayProcesses() === $baseline, 'relay: после остановки процессов не осталось (2)');
+    $left = array_diff_key(relayProcesses(), $baseline);
+    check($left === [], 'relay: после остановки процессов не осталось (2)' . ($left ? ' — остались: ' . json_encode($left) : ''));
 
     // ---- SOCKS5 upstream с логином и паролем
     $slog = $tmp . '/socks.log';
@@ -152,7 +154,8 @@ try {
     $r = WrfClient::fetch($http['url'] . '/ok', $relay['url'], WrfClient::UA, 5);
     check($r['status'] !== 200, 'socks5: неверный пароль — ответ не 200');
     WrfClient::relayStop($relay);
-    check(relayProcesses() === $baseline, 'relay: после остановки процессов не осталось (3)');
+    $left = array_diff_key(relayProcesses(), $baseline);
+    check($left === [], 'relay: после остановки процессов не осталось (3)' . ($left ? ' — остались: ' . json_encode($left) : ''));
 
     // ---- TLS к upstream (https-прокси): проверка сертификата по имени хоста; без доверия — 502
     $openssl = null;
@@ -182,7 +185,8 @@ try {
             $r = WrfClient::fetch($http['url'] . '/ok', $relay['url'], WrfClient::UA, 5);
             check($r['status'] === 502, 'https upstream: сертификат не доверен — 502, без слепого доверия');
             WrfClient::relayStop($relay);
-            check(relayProcesses() === $baseline, 'relay: после остановки процессов не осталось (4)');
+            $left = array_diff_key(relayProcesses(), $baseline);
+    check($left === [], 'relay: после остановки процессов не осталось (4)' . ($left ? ' — остались: ' . json_encode($left) : ''));
         }
     }
 

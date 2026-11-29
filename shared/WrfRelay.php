@@ -57,7 +57,19 @@ final class WrfRelay
         pcntl_async_signals(true);
         pcntl_signal(SIGCHLD, SIG_IGN);
         pcntl_signal(SIGPIPE, SIG_IGN);
+        // SIGTERM: завершить всю свою группу (ветки соединений) и себя. Группа своя — только если
+        // процесс лидер группы (proc_open с create_new_session из fetch.php); иначе — только выйти,
+        // чтобы не задеть группу терминала, из которой ретранслятор запустили вручную.
         $stop = static function (): void {
+            pcntl_signal(SIGTERM, SIG_DFL);
+            $leader = !function_exists('posix_getpgid') || posix_getpgid(0) === posix_getpid();
+            if ($leader) {
+                if (function_exists('posix_kill')) {
+                    posix_kill(0, SIGTERM);
+                } else {
+                    exec('kill -TERM 0 2>/dev/null');
+                }
+            }
             exit(0);
         };
         pcntl_signal(SIGTERM, $stop);

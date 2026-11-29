@@ -118,7 +118,8 @@ try {
     check(is_file($tmp . '/upstream.log') && str_contains((string)file_get_contents($tmp . '/upstream.log'), ' auth=ok'), 'chrome-proxy: curl-попытки дошли до upstream с авторизацией');
     stopFixtureProcess($upstream);
     $upstream = null;
-    check(relayProcesses() === $baseline, 'chrome-proxy: ретранслятор остановлен, процессов не осталось');
+    $left = array_diff_key(relayProcesses(), $baseline);
+    check($left === [], 'chrome-proxy: ретранслятор остановлен, процессов не осталось' . ($left ? ' — остались: ' . json_encode($left) : ''));
 
     // ---- chrome-proxy без chrome в PATH — не запускается
     $r = $run([$base . '/challenge', '--no-wayback', '--no-playwright', '--proxy', 'http://user:SECRET@127.0.0.1:1'], ['PATH' => pathOnly($tmp . '/nobin')]);

@@ -208,18 +208,21 @@ function stopFixtureProcess(?array $p): void
     proc_close($p['proc']);
 }
 
-/** Число живых процессов ретранслятора (scripts/relay.php) — для проверки «не осиротел». */
-function relayProcesses(): int
+/**
+ * Живые процессы ретранслятора (scripts/relay.php): pid => 'ppid pgid stat etime args'.
+ * Для проверки «не осиротел»; непустой список попадает в сообщение упавшего теста.
+ */
+function relayProcesses(): array
 {
     $out = [];
-    exec("ps -eo args= 2>/dev/null", $out);
-    $n = 0;
+    exec("ps -eo pid=,ppid=,pgid=,stat=,etime=,args= 2>/dev/null", $out);
+    $found = [];
     foreach ($out as $line) {
-        if (preg_match('~^\S*php(\d+(\.\d+)*)?\s+\S*scripts/relay\.php(\s|$)~', trim($line))) {
-            $n++;
+        if (preg_match('~^\s*(\d+)\s+(\d+)\s+(\d+)\s+(\S+)\s+(\S+)\s+(.*)$~', trim($line), $m) && preg_match('~(^|/)php[0-9.]*\s+\S*scripts/relay\.php(\s|$)~', $m[6])) {
+            $found[(int)$m[1]] = trim($m[2] . ' ' . $m[3] . ' ' . $m[4] . ' ' . $m[5] . ' ' . mb_substr($m[6], 0, 80));
         }
     }
-    return $n;
+    return $found;
 }
 
 function rmrf(string $dir): void

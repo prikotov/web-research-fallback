@@ -221,19 +221,45 @@ final class WrfClient
         return ['proc' => $proc, 'listen' => $d['listen'], 'url' => 'http://' . $d['listen']];
     }
 
-    /** Останов ретранслятора: SIGTERM всей группе процессов (родитель + ветки соединений), затем ожидание. */
+    /**
+     * Останов ретранслятора: SIGTERM всей группе процессов (родитель + ветки соединений;
+     * ретранслятор при SIGTERM тоже завершает свою группу), ожидание ухода, при необходимости
+     * SIGKILL группе. Гарантирует, что ветки соединений не остаются.
+     */
     public static function relayStop(array $relay): void
     {
         if (!is_resource($relay['proc'] ?? null)) {
             return;
         }
         $st = proc_get_status($relay['proc']);
+        $pid = (int)($st['pid'] ?? 0);
+        $groupExists = static function (int $pgid): bool {
+            if ($pgid <= 0) {
+                return false;
+            }
+            if (function_exists('posix_kill')) {
+                return posix_kill(-$pgid, 0) || posix_kill($pgid, 0);
+            }
+            return false;
+        };
         if (!empty($st['running'])) {
-            if (function_exists('posix_kill') && !posix_kill(-$st['pid'], SIGTERM)) {
+            if (!(function_exists('posix_kill') && posix_kill(-$pid, SIGTERM))) {
                 proc_terminate($relay['proc'], SIGTERM);
             }
         }
         proc_close($relay['proc']);
+        if ($pid <= 0) {
+            return;
+        }
+        $deadline = microtime(true) + 3;
+        while ($groupExists($pid) && microtime(true) < $deadline) {
+            usleep(50000);
+        }
+        if ($groupExists($pid) && function_exists('posix_kill')) {
+            @posix_kill(-$pid, SIGKILL);
+            @posix_kill($pid, SIGKILL);
+            usleep(100000);
+        }
     }
 
     /**
