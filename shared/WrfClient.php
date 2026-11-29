@@ -195,7 +195,7 @@ final class WrfClient
     /**
      * Запуск локального ретранслятора (scripts/relay.php) для upstream-прокси.
      * Адрес upstream с учётными данными передаётся ребёнку через env, не через аргументы.
-     * @return array{proc:resource,listen:string,url:string}|null
+     * @return array{proc:resource,listen:string,url:string,pid:int}|null
      */
     public static function relayStart(string $upstream): ?array
     {
@@ -215,51 +215,55 @@ final class WrfClient
         fclose($pipes[1]);
         $d = is_string($line) ? json_decode($line, true) : null;
         if (!is_array($d) || empty($d['ok']) || !is_string($d['listen'] ?? null)) {
-            self::relayStop(['proc' => $proc, 'listen' => '', 'url' => '']);
+            self::relayStop(['proc' => $proc, 'listen' => '', 'url' => '', 'pid' => 0]);
             return null;
         }
-        return ['proc' => $proc, 'listen' => $d['listen'], 'url' => 'http://' . $d['listen']];
+        return ['proc' => $proc, 'listen' => $d['listen'], 'url' => 'http://' . $d['listen'], 'pid' => (int)($d['pid'] ?? 0)];
     }
 
     /**
-     * Останов ретранслятора: SIGTERM всей группе процессов (родитель + ветки соединений;
-     * ретранслятор при SIGTERM тоже завершает свою группу), ожидание ухода, при необходимости
-     * SIGKILL группе. Гарантирует, что ветки соединений не остаются.
+     * Останов ретранслятора: SIGTERM самому процессу и его группе (ветки соединений),
+     * ожидание ухода, при необходимости SIGKILL. Гарантирует, что ветки не остаются.
      */
     public static function relayStop(array $relay): void
     {
         if (!is_resource($relay['proc'] ?? null)) {
             return;
         }
+        // Настоящий pid ретранслятора — из его строки готовности; pid из proc_get_status может быть
+        // промежуточной оболочкой (наблюдалось на раннере GitHub Actions).
         $st = proc_get_status($relay['proc']);
-        $pid = (int)($st['pid'] ?? 0);
-        $groupExists = static function (int $pgid): bool {
-            if ($pgid <= 0) {
-                return false;
-            }
+        $pid = (int)($relay['pid'] ?? 0) > 0 ? (int)$relay['pid'] : (int)($st['pid'] ?? 0);
+        $alive = static function (int $p): bool {
+            return $p > 0 && function_exists('posix_kill') && posix_kill($p, 0);
+        };
+        $signal = static function (int $sig) use ($relay, $pid): void {
             if (function_exists('posix_kill')) {
-                return posix_kill(-$pgid, 0) || posix_kill($pgid, 0);
+                @posix_kill($pid, $sig);
+                @posix_kill(-$pid, $sig); // группа, если ретранслятор — её лидер
             }
-            return false;
+            proc_terminate($relay['proc'], $sig);
+        };
+        // ожидание: proc_get_status забирает завершившегося ребёнка (иначе он зомби, а зомби «жив» для kill(pid, 0))
+        $gone = function () use ($relay, $alive, $pid): bool {
+            $st = proc_get_status($relay['proc']);
+            return empty($st['running']) && !$alive($pid);
         };
         if (!empty($st['running'])) {
-            if (!(function_exists('posix_kill') && posix_kill(-$pid, SIGTERM))) {
-                proc_terminate($relay['proc'], SIGTERM);
+            $signal(SIGTERM);
+            $deadline = microtime(true) + 3;
+            while (!$gone() && microtime(true) < $deadline) {
+                usleep(50000);
+            }
+            if (!$gone()) {
+                $signal(SIGKILL);
+                $deadline = microtime(true) + 1;
+                while (!$gone() && microtime(true) < $deadline) {
+                    usleep(50000);
+                }
             }
         }
         proc_close($relay['proc']);
-        if ($pid <= 0) {
-            return;
-        }
-        $deadline = microtime(true) + 3;
-        while ($groupExists($pid) && microtime(true) < $deadline) {
-            usleep(50000);
-        }
-        if ($groupExists($pid) && function_exists('posix_kill')) {
-            @posix_kill(-$pid, SIGKILL);
-            @posix_kill($pid, SIGKILL);
-            usleep(100000);
-        }
     }
 
     /**

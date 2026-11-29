@@ -100,23 +100,30 @@ try {
     file_put_contents($c2, '{}');
     check(WrfClient::ensureConfigIgnored($c2) === true, 'gitignore: вне git — true');
     check(!file_exists($plain . '/.gitignore'), 'gitignore: вне git — .gitignore не создаётся');
-    $repo = $tmp . '/repo';
-    mkdir($repo . '/sub', 0755, true);
-    exec('git init -q ' . escapeshellarg($repo));
-    $c3 = $repo . '/sub/' . WrfClient::CONFIG_NAME;
-    file_put_contents($c3, '{}');
-    check(WrfClient::ensureConfigIgnored($c3) === false, 'gitignore: в git без записи — пополняет');
-    check(in_array(WrfClient::CONFIG_NAME, array_map('trim', file($repo . '/.gitignore', FILE_IGNORE_NEW_LINES)), true), 'gitignore: запись именем файла в корне репозитория');
-    check(WrfClient::ensureConfigIgnored($c3) === true, 'gitignore: повторно — уже закрыт');
-    $repo2 = $tmp . '/repo2';
-    mkdir($repo2);
-    exec('git init -q ' . escapeshellarg($repo2));
-    file_put_contents($repo2 . '/.gitignore', WrfClient::CONFIG_NAME . "\n");
-    $c4 = $repo2 . '/' . WrfClient::CONFIG_NAME;
-    file_put_contents($c4, '{}');
-    $before = (string)file_get_contents($repo2 . '/.gitignore');
-    check(WrfClient::ensureConfigIgnored($c4) === true, 'gitignore: запись была — true');
-    check((string)file_get_contents($repo2 . '/.gitignore') === $before, 'gitignore: запись была — файл не менялся');
+    $git = null;
+    exec('command -v git 2>/dev/null', $g, $grc);
+    $git = $grc === 0 && isset($g[0]) ? trim($g[0]) : null;
+    if ($git === null) {
+        check(true, 'SKIP: git не установлен — проверка .gitignore внутри репозитория не запускалась');
+    } else {
+        $repo = $tmp . '/repo';
+        mkdir($repo . '/sub', 0755, true);
+        exec('git init -q ' . escapeshellarg($repo));
+        $c3 = $repo . '/sub/' . WrfClient::CONFIG_NAME;
+        file_put_contents($c3, '{}');
+        check(WrfClient::ensureConfigIgnored($c3) === false, 'gitignore: в git без записи — пополняет');
+        check(is_file($repo . '/.gitignore') && in_array(WrfClient::CONFIG_NAME, array_map('trim', file($repo . '/.gitignore', FILE_IGNORE_NEW_LINES)), true), 'gitignore: запись именем файла в корне репозитория');
+        check(WrfClient::ensureConfigIgnored($c3) === true, 'gitignore: повторно — уже закрыт');
+        $repo2 = $tmp . '/repo2';
+        mkdir($repo2);
+        exec('git init -q ' . escapeshellarg($repo2));
+        file_put_contents($repo2 . '/.gitignore', WrfClient::CONFIG_NAME . "\n");
+        $c4 = $repo2 . '/' . WrfClient::CONFIG_NAME;
+        file_put_contents($c4, '{}');
+        $before = (string)file_get_contents($repo2 . '/.gitignore');
+        check(WrfClient::ensureConfigIgnored($c4) === true, 'gitignore: запись была — true');
+        check((string)file_get_contents($repo2 . '/.gitignore') === $before, 'gitignore: запись была — файл не менялся');
+    }
 
     // ---- Парсеры выдачи: ddg lite (фикстура — фрагмент реальной выдачи)
     $ddg = WrfClient::parseDdgLite((string)file_get_contents($root . '/tests/fixtures/ddg-lite.html'), 10);

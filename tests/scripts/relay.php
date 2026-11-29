@@ -121,7 +121,7 @@ try {
     check(in_array("CONNECT {$httpHostPort} auth=ok", $upLines(), true), 'CONNECT: к upstream ушёл с авторизацией');
     WrfClient::relayStop($relay);
     $left = array_diff_key(relayProcesses(), $baseline);
-    check($left === [], 'relay: после остановки процессов не осталось' . ($left ? ' — остались: ' . json_encode($left) : ''));
+    check($left === [], 'relay: после остановки процессов не осталось' . ($left ? ' — остались: ' . json_encode($left) . ' relay pid=' . ($relay['pid'] ?? '?') . ' proc pid=' . proc_get_status($relay['proc'])['pid'] : ''));
 
     // ---- Неверный пароль upstream: 407 прозрачно клиенту
     $relay = $relayFor('http://u:WRONG@' . $upAddr);
@@ -191,7 +191,7 @@ try {
     }
 
     // ---- Останов уже остановленного и пустого дескриптора — без ошибок
-    WrfClient::relayStop(['proc' => 'x', 'listen' => '', 'url' => '']);
+    WrfClient::relayStop(['proc' => 'x', 'listen' => '', 'url' => '', 'pid' => 0]);
     check(true, 'relay: остановка пустого дескриптора без ошибок');
 } finally {
     foreach ($relays as $r) {

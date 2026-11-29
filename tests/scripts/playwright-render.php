@@ -22,7 +22,9 @@ $log = $tmp . '/stub.log';
 $node = WrfClient::nodeBin();
 check($node !== null, 'node есть в PATH');
 if ($node === null) {
-    testFinish('playwright-render');
+    // инструмент не установлен — пропуск отмечен явно, а не спрятан в «OK, 1 тест»
+    echo "playwright-render: SKIP — node нет в PATH, способ playwright недоступен, рендер не проверялся\n";
+    exit(0);
 }
 check(is_file($stub . '/playwright/index.js'), 'заглушка playwright на месте');
 

@@ -14,6 +14,8 @@ declare(strict_types=1);
  * аргументы видны в списке процессов. Одна ветка (pcntl_fork) на соединение, блокирующий I/O
  * с таймаутами. После строки готовности в stdout ничего не пишет; ошибки — в stderr,
  * без адреса upstream и учётных данных.
+ * Готовность: {"ok":true,"listen":"127.0.0.1:PORT","pid":<собственный pid>} — pid нужен остановке:
+ * pid дочернего процесса из proc_open может быть промежуточной оболочкой, а не ретранслятором.
  */
 final class WrfRelay
 {
@@ -51,7 +53,7 @@ final class WrfRelay
             fwrite(STDERR, "relay: cannot listen on 127.0.0.1 (errno {$errno})\n");
             return 1;
         }
-        echo json_encode(['ok' => true, 'listen' => (string)stream_socket_get_name($server, false)]), "\n";
+        echo json_encode(['ok' => true, 'listen' => (string)stream_socket_get_name($server, false), 'pid' => getmypid()]), "\n";
         fflush(STDOUT);
 
         pcntl_async_signals(true);

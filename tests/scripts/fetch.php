@@ -128,25 +128,29 @@ try {
 
     // ---- playwright: заглушка модуля, системный chrome (channel); прямой запуск, затем через прокси
     $nodePath = pathWithNodeOnly($tmp);
-    check($nodePath !== null, 'node есть в PATH (для тестов playwright)');
     $pwEnv = array_merge(isolatedEnv($tmp), ['WEB_RESEARCH_FALLBACK_PLAYWRIGHT_MODULES' => $stub, 'WRF_STUB_MODE' => 'ok', 'PATH' => $nodePath ?: pathOnly($tmp . '/nobin')]);
-    $r = runPhp($script, [$base . '/challenge', '--out', $tmp . '/pw.html', '--no-chrome', '--no-wayback'], $pwEnv);
-    $d = json_decode($r['stdout'], true) ?: [];
-    check($r['rc'] === 0 && ($d['method'] ?? '') === 'playwright' && str_contains((string)file_get_contents($tmp . '/pw.html'), 'Rendered by stub'), 'playwright: сработал после отказа curl и chrome');
-    check(($d['tools']['playwright'] ?? false) === true && ($d['tools']['chrome'] ?? true) === false, 'playwright: tools отражает наличие инструментов');
-    $pwAttempts = array_values(array_filter($d['attempts'] ?? [], static fn ($a) => str_starts_with((string)$a['method'], 'playwright')));
-    check(count($pwAttempts) === 1 && $pwAttempts[0]['method'] === 'playwright' && $pwAttempts[0]['note'] === 'engine=chrome', 'playwright: попытка с движком в пометке');
-    $pwEnv2 = array_merge($pwEnv, ['WRF_STUB_MODE' => 'fail_direct']);
-    $r = runPhp($script, [$base . '/challenge', '--out', $tmp . '/pw2.html', '--no-chrome', '--no-wayback', '--proxy', 'http://u:SECRETPW@127.0.0.1:1'], $pwEnv2);
-    $d = json_decode($r['stdout'], true) ?: [];
-    $pwAttempts = array_values(array_filter($d['attempts'] ?? [], static fn ($a) => str_starts_with((string)$a['method'], 'playwright')));
-    check($r['rc'] === 0 && ($d['method'] ?? '') === 'playwright-proxy' && count($pwAttempts) === 2 && str_contains((string)$pwAttempts[0]['note'], 'ERR_CONNECTION_RESET'), 'playwright-proxy: после провала прямого — через прокси');
-    check(!str_contains($r['stdout'], 'SECRETPW') && !str_contains($r['stderr'], 'SECRETPW'), 'playwright-proxy: пароль прокси не попадает в stdout/stderr');
-    $r = runPhp($script, [$base . '/challenge', '--no-chrome', '--no-wayback', '--no-playwright'], $pwEnv);
-    $d = json_decode($r['stdout'], true) ?: [];
-    $pwAttempts = array_values(array_filter($d['attempts'] ?? [], static fn ($a) => str_starts_with((string)$a['method'], 'playwright')));
-    check($r['rc'] === 1 && $pwAttempts === [] && !str_contains(implode(';', array_column($d['attempts'] ?? [], 'note')), 'playwright'), 'no-playwright: попыток playwright нет');
+    if ($nodePath === null) {
+        check(true, 'SKIP: node нет в PATH — способ playwright в fetch.php не проверялся');
+    }
+    if ($nodePath !== null) {
+        $r = runPhp($script, [$base . '/challenge', '--out', $tmp . '/pw.html', '--no-chrome', '--no-wayback'], $pwEnv);
+        $d = json_decode($r['stdout'], true) ?: [];
+        check($r['rc'] === 0 && ($d['method'] ?? '') === 'playwright' && str_contains((string)file_get_contents($tmp . '/pw.html'), 'Rendered by stub'), 'playwright: сработал после отказа curl и chrome');
+        check(($d['tools']['playwright'] ?? false) === true && ($d['tools']['chrome'] ?? true) === false, 'playwright: tools отражает наличие инструментов');
+        $pwAttempts = array_values(array_filter($d['attempts'] ?? [], static fn ($a) => str_starts_with((string)$a['method'], 'playwright')));
+        check(count($pwAttempts) === 1 && $pwAttempts[0]['method'] === 'playwright' && $pwAttempts[0]['note'] === 'engine=chrome', 'playwright: попытка с движком в пометке');
+        $pwEnv2 = array_merge($pwEnv, ['WRF_STUB_MODE' => 'fail_direct']);
+        $r = runPhp($script, [$base . '/challenge', '--out', $tmp . '/pw2.html', '--no-chrome', '--no-wayback', '--proxy', 'http://u:SECRETPW@127.0.0.1:1'], $pwEnv2);
+        $d = json_decode($r['stdout'], true) ?: [];
+        $pwAttempts = array_values(array_filter($d['attempts'] ?? [], static fn ($a) => str_starts_with((string)$a['method'], 'playwright')));
+        check($r['rc'] === 0 && ($d['method'] ?? '') === 'playwright-proxy' && count($pwAttempts) === 2 && str_contains((string)$pwAttempts[0]['note'], 'ERR_CONNECTION_RESET'), 'playwright-proxy: после провала прямого — через прокси');
+        check(!str_contains($r['stdout'], 'SECRETPW') && !str_contains($r['stderr'], 'SECRETPW'), 'playwright-proxy: пароль прокси не попадает в stdout/stderr');
+        $r = runPhp($script, [$base . '/challenge', '--no-chrome', '--no-wayback', '--no-playwright'], $pwEnv);
+        $d = json_decode($r['stdout'], true) ?: [];
+        $pwAttempts = array_values(array_filter($d['attempts'] ?? [], static fn ($a) => str_starts_with((string)$a['method'], 'playwright')));
+        check($r['rc'] === 1 && $pwAttempts === [] && !str_contains(implode(';', array_column($d['attempts'] ?? [], 'note')), 'playwright'), 'no-playwright: попыток playwright нет');
 
+    }
     // ---- playwright недоступен — попытка с пометкой, чтобы было видно, почему не пробовали
     $r = $run([$base . '/challenge', '--no-chrome', '--no-wayback'], ['PATH' => pathOnly($tmp . '/nobin')]);
     check($r['rc'] === 1 && str_contains($notes($r['report']), 'playwright=playwright not available') && ($r['report']['tools']['playwright'] ?? true) === false, 'playwright: недоступен — пометка в attempts, tools.playwright=false');
